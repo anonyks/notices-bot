@@ -12,6 +12,8 @@ NPT = ZoneInfo('Asia/Kathmandu')
 
 DEADLINE_CATEGORIES = ('assignment', 'general')
 DEFAULT_DEADLINE_TIME = '23:59'
+# a custom reminder missed by more than this is dropped, not sent late
+REMINDER_LATE_LIMIT = timedelta(hours=1)
 
 
 def now_npt():
@@ -313,7 +315,7 @@ def custom_reminders_due(rows, now=None):
         r for r in rows
         if has_deadline(r) and r.get('reminder_at') and not r.get('reminder_sent')
         and r.get('status') not in ('expired', 'scheduled')
-        and datetime.fromisoformat(r['reminder_at']) <= now
+        and timedelta(0) <= now - datetime.fromisoformat(r['reminder_at']) <= REMINDER_LATE_LIMIT
         and not is_expired(r['deadline_ad'], now, r.get('deadline_time'))
     ]
 

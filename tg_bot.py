@@ -1431,7 +1431,8 @@ class TgMenu:
     async def send_due_custom_reminders(self):
         """Send once. Retry only when it clearly never arrived, so no reposts."""
         for n in dn.custom_reminders_due(store.load_manual()):
-            if dn.now_npt() < reminder_retry_after.get(n['id'], dn.now_npt()):
+            retry_at = reminder_retry_after.get(n['id'])
+            if retry_at and dn.now_npt() < retry_at:
                 continue
             text = format_reminder_bundle([n])
             tg, dc, unsure = [], [], []
