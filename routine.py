@@ -421,11 +421,28 @@ def _tg_len(text):
 
 
 def get_initials(name):
-    return ''.join(p[0].upper() for p in name.replace('Dr.', '').strip().split() if p)
+    name = html_lib.unescape(name)
+    return html_lib.escape(''.join(p[0].upper() for p in name.replace('Dr.', '').strip().split() if p))
+
+
+def _plain(value):
+    """Site text made safe to place in the PDF's HTML. Numbers pass through."""
+    if value is None or isinstance(value, (bool, int, float)):
+        return value
+    return html_lib.escape(str(value))
+
+
+def _safe_cell(c):
+    safe = dict(c, labGroup=_plain(c.get('labGroup')))
+    for key in ('subject', 'room'):
+        safe[key] = {k: _plain(v) for k, v in (c.get(key) or {}).items()}
+    safe['teachers'] = [{k: _plain(v) for k, v in t.items()} for t in c.get('teachers') or []]
+    return safe
 
 
 def generate_pdf(raw_cells, signatories=()):
     """Static HTML -> PDF via weasyprint, straight from the JSON. No browser."""
+    raw_cells = [_safe_cell(c) for c in raw_cells]
     academic = next((c['academic_class'] for c in raw_cells if c.get('academic_class')), {})
     parts = year_part(academic.get('semester') or ROUTINE_PARAMS['semester'])
     title_part = f', {parts[0]} Year {parts[1]} Part' if parts else ''
@@ -639,7 +656,7 @@ async def deliver_pending(http, state, raw_cells, tg_token, tg_chat_ids,
                 refs = await send_discord_text_file(
                     text, file_bytes=attach,
                     filename=PDF_SEND_NAME if attach else None,
-                    only_webhooks=[hooks[hook]], unsure=unsure,
+                    only_webhooks=[hooks[hook]], unsure=unsure, mentions=False,
                 )
             except Exception as e:
                 print(f'[ROUTINE] discord result unknown, not retrying: {type(e).__name__}')

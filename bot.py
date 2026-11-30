@@ -565,6 +565,15 @@ def _media_name(item):
     )
 
 
+# text taken from college sites must never ping anyone
+NO_MENTIONS = {'parse': []}
+
+
+def _no_ping_form(form):
+    """Multipart posts can only carry allowed_mentions inside payload_json."""
+    return {'payload_json': json.dumps({**form, 'allowed_mentions': NO_MENTIONS})}
+
+
 async def send_discord(webhook, msg, files):
     """Send one scraped notice to one webhook: 'sent', 'retry' or 'unsure'."""
     results = []
@@ -596,26 +605,27 @@ async def send_discord(webhook, msg, files):
             print(f'discord: skip fat file {fn} ({len(body)/1024/1024:.1f}MB), link-only')
             state = 'skip'
             if text:
-                state, _ = await post(json={'content': text}, timeout=10)
+                state, _ = await post(json={'content': text, 'allowed_mentions': NO_MENTIONS}, timeout=10)
         else:
-            state, status = await post(data={'content': text}, files={'file': (fn, body)}, timeout=60)
+            state, status = await post(data=_no_ping_form({'content': text}), files={'file': (fn, body)}, timeout=60)
             if status == 413:
                 print(f'discord 413 on {fn}, posting link only')
                 state = 'skip'
                 if text:
-                    state, _ = await post(json={'content': text}, timeout=10)
+                    state, _ = await post(json={'content': text, 'allowed_mentions': NO_MENTIONS}, timeout=10)
         results.append(state)
         if state == 'sent':
             text = ''
     if not files:
-        state, _ = await post(json={'content': text}, timeout=10)
+        state, _ = await post(json={'content': text, 'allowed_mentions': NO_MENTIONS}, timeout=10)
         results.append(state)
     return _combine(results)
 
 
 async def send_discord_text_file(caption, file_bytes=None, filename=None, reply_to_refs=None,
-                                 only_webhooks=None, unsure=None):
+                                 only_webhooks=None, unsure=None, mentions=True):
     """Post to Discord webhooks. Returns [{webhook_url, message_id, ...}, ...] when possible.
+    mentions=False stops @everyone and the like from pinging.
     only_webhooks limits which webhooks get it. unsure (a list) collects webhooks
     that may have posted even though no ref came back.
     reply_to_refs: optional published discord refs — reply under matching webhook's message.
@@ -648,6 +658,8 @@ async def send_discord_text_file(caption, file_bytes=None, filename=None, reply_
 
             async def _post_json(content, extra=None):
                 data = {'content': content[:1900]}
+                if not mentions:
+                    data['allowed_mentions'] = NO_MENTIONS
                 if extra:
                     data.update(extra)
                 return await _discord_post(url, json=data, timeout=10)
@@ -673,7 +685,7 @@ async def send_discord_text_file(caption, file_bytes=None, filename=None, reply_
                         })
                     r = await _discord_post(
                         url,
-                        data=form,
+                        data=form if mentions else _no_ping_form(form),
                         files={'file': (filename, file_payload)},
                         timeout=60,
                     )
@@ -686,7 +698,7 @@ async def send_discord_text_file(caption, file_bytes=None, filename=None, reply_
                         print(f'discord reply-to rejected ({r.status_code}) — bare send with file')
                         r = await _discord_post(
                             url,
-                            data={'content': body[:1900]},
+                            data={'content': body[:1900]} if mentions else _no_ping_form({'content': body[:1900]}),
                             files={'file': (filename, file_payload)},
                             timeout=60,
                         )
