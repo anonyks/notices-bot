@@ -59,6 +59,7 @@ ROUTINE_TIMEOUT = 60
 ROUTINE_RETRY_WAITS = (5, 20)
 KEEP_ALERTS = 20  # finished alerts kept for their message ids
 REPLACE_WINDOW = timedelta(hours=24)
+NOTE_MAX = 400  # longer notes are cut in the message; the PDF has all of it
 REVERSED_TEXT = 'The earlier change was reversed. The routine is back to its previous version.'
 
 
@@ -240,6 +241,33 @@ def _class_name(c):
     return c['subject'] + (f" group {c['labGroup']}" if c['labGroup'] else '')
 
 
+def routine_meta(raw_cells, previous=None):
+    """Effective date and class note. A missing date or class block keeps the
+    last known value, so a patchy reply is not reported as a change."""
+    meta = dict(previous or {})
+    academic = next((c['academic_class'] for c in raw_cells if c.get('academic_class')), None)
+    if academic:
+        if academic.get('effective_from'):
+            meta['effective_from'] = academic['effective_from']
+        if 'class_note' in academic:
+            meta['class_note'] = (academic['class_note'] or '').strip()
+    return meta
+
+
+def meta_changes(old, new):
+    """Lines for the message. Values never saved before are not changes."""
+    lines = []
+    before, after = old.get('effective_from'), new.get('effective_from')
+    if before and after and before != after:
+        lines.append(f'Effective From: {bs_date_label(after) or after} (was {bs_date_label(before) or before})')
+    if 'class_note' in old and old['class_note'] != new.get('class_note'):
+        note = new.get('class_note') or ''
+        if len(note) > NOTE_MAX:
+            note = note[:NOTE_MAX].rstrip() + '...'
+        lines.append(f'Important Note: {note}' if note else 'Important Note removed')
+    return lines
+
+
 def _match_old(new_cells, old_cells):
     """{index of new cell: (kind, old cell)} for classes that existed before."""
     left, matches = list(old_cells), {}
@@ -335,7 +363,7 @@ def _change_blocks(new_cells, matches, removed):
     return blocks
 
 
-def build_messages(old_cells, new_cells):
+def build_messages(old_cells, new_cells, extras=()):
     """One affected day: its new timetable with what changed marked. Several
     days: only the changes (the PDF has the full timetable). Split into several
     messages, never cut off, if it exceeds the caption limit."""
@@ -372,6 +400,9 @@ def build_messages(old_cells, new_cells):
         blocks.append((title, f'{title}\n\n' + entries[0], True, '\n\n'))
         blocks += [(title, text, False, '\n\n') for text in entries[1:] + gone]
 
+    # date and note changes go first
+    blocks = [('', line, True, '\n\n') for line in extras] + blocks
+
     limit = CAPTION_MAX - _tg_len(f'\n\n📎 {PDF_SEND_NAME}')
     messages = ['\n'.join(MESSAGE_HEAD)]
     for title, block, starts_group, gap in blocks:
@@ -406,6 +437,9 @@ def generate_pdf(raw_cells, signatories=()):
         f'<div class="sign-role">{html_lib.escape(name)}</div><div>{html_lib.escape(position)}</div></div>'
         for label, name, position in signatories
     )
+    note = (academic.get('class_note') or '').strip()
+    note_block = (f'<div class="note-box"><div class="note-title">Important Note</div>'
+                  f'<div class="note-text">{html_lib.escape(note)}</div></div>') if note else ''
     signature_block = f'<div class="signatures">{signature_cells}</div>' if signature_cells else ''
     days = ['Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday']
     legend = {}
@@ -448,12 +482,13 @@ def generate_pdf(raw_cells, signatories=()):
                     grp = f"{c['labGroup']} | " if c.get('labGroup') else ''
                     inits = ', '.join(get_initials(t['name']) for t in c.get('teachers', []))
                     badge = ' <span class="badge-l">L</span>' if c.get('course_type') == 'PR' else ''
-                    # a class that doesn't fill the whole cell shows its own time
-                    when = ''
-                    if (c['periodIndex'], c.get('periods') or 1) != (pi, span):
-                        when = f"{_hm(c.get('start_time'))}-{_hm(c.get('end_time'))} | "
-                    cards += (f'<div class="concurrent-card"><div class="subj-name">{(c.get("subject") or {}).get("name", "")}</div>'
-                              f'<div class="subj-meta">{when}{room} | <span class="badge-group">{grp}</span>{inits}{badge}</div></div>')
+                    # a shorter class sits only under its own periods, like the official page
+                    start, width = c['periodIndex'] - pi, min(c.get('periods') or 1, span)
+                    place = ''
+                    if (start, width) != (0, span):
+                        place = f' style="margin-left:{100 * start / span:.2f}%;width:{100 * width / span:.2f}%"'
+                    cards += (f'<div class="concurrent-card"{place}><div class="subj-name">{(c.get("subject") or {}).get("name", "")}</div>'
+                              f'<div class="subj-meta">{room} | <span class="badge-group">{grp}</span>{inits}{badge}</div></div>')
                 row += f'<td colspan="{span}" style="background:#f9fafb;padding:2px;height:52px;"><div class="concurrent-container">{cards}</div></td>'
             else:
                 c = cluster[0]
@@ -494,6 +529,9 @@ th.period-header {{ background: #f9fafb; padding: 4px 2px; }}
 .concurrent-container {{ display: flex; flex-direction: column; gap: 3px; height: 100%; padding: 2.5px; }}
 .concurrent-card {{ border: 1.5px solid #e5e7eb; border-radius: 4px; padding: 3px; display: flex; flex-direction: column; justify-content: center; flex: 1; }}
 .legend-box {{ margin-top: 8px; border: 1px solid #e5e7eb; border-radius: 5px; background: #f9fafb; padding: 5px 8px; font-size: 7.5pt; color: #374151; }}
+.note-box {{ margin-top: 8px; border: 1px solid #dbeafe; border-radius: 5px; background: #eff6ff; padding: 5px 8px; }}
+.note-title {{ font-size: 8pt; font-weight: 700; color: #1e40af; }}
+.note-text {{ font-size: 8pt; color: #111827; margin-top: 2px; white-space: pre-line; }}
 .meta {{ display: flex; justify-content: space-between; font-size: 9pt; margin-top: 8px; }}
 .signatures {{ display: flex; gap: 8px; margin-top: 30px; }}
 .sign {{ flex: 1; border-top: 1px solid #111827; padding-top: 3px; text-align: center; font-size: 8pt; font-style: italic; }}
@@ -509,6 +547,7 @@ th.period-header {{ background: #f9fafb; padding: 4px 2px; }}
 <div class="meta"><div>{year_line}</div><div>{effective_line}</div></div>
 <table><thead><tr><th class="day-header">Day/Period</th>{head_cells}</tr></thead>
 <tbody>{body_rows}</tbody></table>
+{note_block}
 <div class="legend-box">{legend_str}</div>
 {signature_block}
 </body></html>"""
@@ -691,16 +730,24 @@ async def check_and_notify(http, tg_token, tg_chat_ids, send_discord_text_file=N
 
     state = store.load_routine_state()
     if not state:
-        store.save_routine_state({'hash': h, 'cells': cells})
+        store.save_routine_state({'hash': h, 'cells': cells, 'meta': routine_meta(raw_cells)})
         print(f'[ROUTINE] first run, saved baseline, {len(cells)} cells. Nothing sent.')
         return
 
-    if state.get('hash') == h:
+    previous = state.get('meta') or {}
+    meta = routine_meta(raw_cells, previous)
+    extras = meta_changes(previous, meta)
+
+    if state.get('hash') == h and not extras:
         print(f'[ROUTINE] no change, {len(cells)} cells.')
+        if meta != previous:
+            # first time these values are seen: remember them, send nothing
+            state['meta'] = meta
+            store.save_routine_state(state)
     else:
         state_before = state.get('cells') or []
-        changes = diff_summary(state_before, cells)
-        state.update(hash=h, cells=cells)
+        changes = extras + diff_summary(state_before, cells)
+        state.update(hash=h, cells=cells, meta=meta)
         if changes:
             print(f'[ROUTINE] CHANGE DETECTED: {len(changes)} change(s)')
             for line in changes:
@@ -713,14 +760,18 @@ async def check_and_notify(http, tg_token, tg_chat_ids, send_discord_text_file=N
                 # one combined alert, compared with the version before the one it replaces
                 base, since, old_ids = replaced
                 alerts = alerts[:len(alerts) - len(batch)]
+                base_meta = batch[0].get('base_meta') or previous
             else:
                 base, since, old_ids = state_before, now.isoformat(), None
-            if diff_summary(base, cells):
-                texts = build_messages(base, cells)
+                base_meta = previous
+            notes = meta_changes(base_meta, meta)
+            if notes or diff_summary(base, cells):
+                texts = build_messages(base, cells, notes)
             else:
                 texts = ['\n'.join(MESSAGE_HEAD + ['', REVERSED_TEXT])]
             for a in alerts:
                 a.pop('base', None)  # only the latest alert needs it
+                a.pop('base_meta', None)
             new_alerts = [{
                 'detected_at': now.isoformat(),
                 'changes': changes if i == 0 else [],
@@ -732,7 +783,7 @@ async def check_and_notify(http, tg_token, tg_chat_ids, send_discord_text_file=N
                 },
                 'published': {'telegram': [], 'discord': []},
             } for i, text in enumerate(texts)]
-            new_alerts[0].update(base=base, since=since)
+            new_alerts[0].update(base=base, base_meta=base_meta, since=since)
             if old_ids:
                 new_alerts[0]['replaces'] = old_ids
             alerts = alerts + new_alerts
