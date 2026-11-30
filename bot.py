@@ -3,7 +3,6 @@ import re
 import json
 import time
 import asyncio
-import random
 from datetime import datetime, timezone
 from pathlib import Path
 from http.server import ThreadingHTTPServer, BaseHTTPRequestHandler
@@ -137,7 +136,6 @@ http = None
 menu = None
 discord_lock = asyncio.Lock()
 discord_cooldown_until = 0.0
-discord_direct_blocked_until = 0.0
 scrape_error_state = {
     'exam': {'key': '', 'refs': []},
     'tcioe': {'key': '', 'refs': []},
@@ -160,15 +158,6 @@ def discord_escape(text):
     for ch in ('`', '*', '_', '~', '|'):
         out = out.replace(ch, '\\' + ch)
     return out
-
-
-# used for discord webhook rate-limit fallback; most webshare sub-accounts
-# ran out of balance (402), only these still work
-PROXY_HOSTS = [
-    'p.webshare.io:80:kuqjlqsv-6:5k7q3uq6o6j5',
-    'p.webshare.io:80:kuqjlqsv-10:5k7q3uq6o6j5',
-    'p.webshare.io:80:lwjfhxdd-rotate:eu1kcrzwlazu',
-]
 
 
 def get_saved():
@@ -238,16 +227,6 @@ def clear_scrape_error(source):
     if state and state['refs']:
         asyncio.ensure_future(_delete_ops_refs(state['refs']))
     scrape_error_state[source] = {'key': '', 'refs': []}
-
-
-def _proxy_urls():
-    proxies_list = list(PROXY_HOSTS)
-    random.shuffle(proxies_list)
-    out = []
-    for raw in proxies_list:
-        host, port, user, pwd = raw.split(':')
-        out.append(f'http://{user}:{pwd}@{host}:{port}')
-    return out
 
 
 async def _get_exam_notices():
@@ -442,8 +421,8 @@ def _attachments_from_medias(medias):
 
 
 async def _discord_post(url, *, json=None, data=None, files=None, timeout=30, tries=3):
-    """Retry webhook posts with one-at-a-time queue, cooldown, and proxy fallback."""
-    global discord_cooldown_until, discord_direct_blocked_until
+    """Retry webhook posts with a one-at-a-time queue and rate-limit cooldown."""
+    global discord_cooldown_until
 
     def retry_after_seconds(resp):
         retry_after = 2.0
@@ -459,75 +438,28 @@ async def _discord_post(url, *, json=None, data=None, files=None, timeout=30, tr
                 pass
         return min(max(retry_after, 1.0), 30.0)
 
-    def is_global_block(resp):
-        text = (resp.text or '').lower()
-        return 'global rate limits' in text or 'blocked from accessing our api temporarily' in text
-
-    async def post_once(proxy=None):
-        if proxy:
-            async with httpx.AsyncClient(proxy=proxy, follow_redirects=True, timeout=timeout) as client:
-                return await client.post(url, json=json, data=data, files=files)
-        return await http.post(url, json=json, data=data, files=files, timeout=timeout)
-
     async with discord_lock:
         loop = asyncio.get_running_loop()
         last = None
-        routes = [None]
-        proxy_count = 0
 
         for attempt in range(1, tries + 1):
-            now = loop.time()
-            if discord_cooldown_until > now:
-                wait = discord_cooldown_until - now
+            wait = discord_cooldown_until - loop.time()
+            if wait > 0:
                 print(f'discord: cooldown {wait:.1f}s')
                 await asyncio.sleep(wait)
 
-            now = loop.time()
-            if discord_direct_blocked_until > now:
-                if proxy_count == 0:
-                    routes = _proxy_urls()[:4]
-                    proxy_count = len(routes)
-                print(f'discord: direct blocked, using {proxy_count} proxies')
-            else:
-                routes = [None] + _proxy_urls()[:4]
-                proxy_count = len(routes) - 1
+            last = await http.post(url, json=json, data=data, files=files, timeout=timeout)
+            if last.status_code != 429:
+                return last
 
-            hit_backoff = False
-            for proxy in routes:
-                last = await post_once(proxy=proxy)
-                if last.status_code != 429:
-                    return last
-
-                retry_after = retry_after_seconds(last)
-                route_name = 'proxy' if proxy else 'direct'
-
-                if is_global_block(last):
-                    discord_cooldown_until = max(discord_cooldown_until, loop.time() + retry_after)
-                    if proxy is None:
-                        # direct route is bad for a while; skip it on later attempts/sends
-                        discord_direct_blocked_until = max(
-                            discord_direct_blocked_until,
-                            loop.time() + max(retry_after * 6, 180.0),
-                        )
-                        routes = _proxy_urls()[:4]
-                        proxy_count = len(routes)
-                        print(f'discord: direct route blocked, trying {proxy_count} proxies')
-                        continue
-                    print(f'discord: global 429 on {route_name}, trying next route')
-                    continue
-
-                discord_cooldown_until = max(discord_cooldown_until, loop.time() + retry_after)
-                print(f'discord: 429 {route_name} retry in {retry_after}s (try {attempt}/{tries})')
-                hit_backoff = True
-                break
-
-            if attempt < tries and (hit_backoff or last is not None):
-                continue
+            retry_after = retry_after_seconds(last)
+            discord_cooldown_until = max(discord_cooldown_until, loop.time() + retry_after)
+            print(f'discord: 429 retry in {retry_after}s (try {attempt}/{tries})')
         return last
 
 
 # errors raised before the request reached the server, so a retry can't duplicate
-NOT_SENT_ERRORS = (httpx.ConnectError, httpx.ConnectTimeout, httpx.ProxyError)
+NOT_SENT_ERRORS = (httpx.ConnectError, httpx.ConnectTimeout)
 
 
 def _outcome(status_code):
