@@ -737,55 +737,6 @@ async def delete_replaced(http, state, tg_token, tg_chat_ids, delete_discord, we
         await _save_now(state)
 
 
-# temporary one-off /routinesend, remove after use
-_manual_sent = set()
-
-
-async def send_layout_fix(http, tg_token, chat_id, send_discord_text_file, webhooks, to_discord):
-    """Sends the current routine PDF with a short note: to the asking Telegram chat,
-    or with to_discord to the Discord webhooks only. Saved state is untouched."""
-    raw_cells = await fetch_routine(http)
-    saved = store.load_routine_state() or {}
-    previous = saved.get('meta') or {}
-    if (content_hash(normalized_cells(raw_cells)) != saved.get('hash')
-            or meta_changes(previous, routine_meta(raw_cells, previous))):
-        return 'Not sent: the live routine differs from the saved one, so "No class changes" may be wrong'
-    signatories = await fetch_signatories(http)
-    if not signatories:
-        return 'Not sent: signatures could not be fetched, try again later'
-    pdf_bytes = await asyncio.to_thread(generate_pdf, raw_cells, signatories)
-    text = '\n'.join(['ROUTINE UPDATE'] + MESSAGE_HEAD[1:] + [
-        '', 'Minor layout fix in the routine PDF. No class changes.', '', f'📎 {PDF_SEND_NAME}'])
-
-    if not to_discord:
-        if 'telegram' in _manual_sent:
-            return 'Not sent: Telegram already has it'
-        message_id, retry = await send_telegram_alert(http, tg_token, chat_id, text, pdf_bytes)
-        if not retry:
-            _manual_sent.add('telegram')
-        if message_id:
-            return 'Telegram: sent. To post it on Discord: /routinesend discord'
-        return 'Telegram: failed, try again' if retry else 'Telegram: not confirmed, check the chat'
-
-    report = []
-    for n, hook in enumerate((w for w in webhooks if w), 1):
-        if hook in _manual_sent:
-            report.append(f'Discord {n}: skipped, already sent')
-            continue
-        unsure = []
-        try:
-            refs = await send_discord_text_file(
-                text, file_bytes=pdf_bytes, filename=PDF_SEND_NAME,
-                only_webhooks=[hook], unsure=unsure, mentions=False)
-        except Exception as e:
-            print(f'[ROUTINE] manual discord result unknown: {type(e).__name__}')
-            refs, unsure = [], [hook]
-        if refs or unsure:
-            _manual_sent.add(hook)
-        report.append(f"Discord {n}: {'sent' if refs else 'not confirmed, check Discord' if unsure else 'failed, try again'}")
-    return '\n'.join(report) or 'Not sent: no Discord webhooks configured'
-
-
 async def check_and_notify(http, tg_token, tg_chat_ids, send_discord_text_file=None, webhooks=(),
                            delete_discord=None):
     """Fetch, compare with the saved baseline, and alert on an actual change.

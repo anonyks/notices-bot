@@ -8,7 +8,6 @@ import httpx
 
 import store
 import dates_npt as dn
-import routine
 
 # per-chat wizard state: { chat_id: {step, draft, ...} }
 sessions = {}
@@ -1522,16 +1521,6 @@ class TgMenu:
             return
         if txt.startswith('/status'):
             await self.cmd_status(chat_id, trigger_mid=msg.get('message_id'))
-            return
-        if txt in ('/routinesend', '/routinesend discord'):
-            try:
-                report = await routine.send_layout_fix(
-                    self.http, self.token, chat_id, self.send_discord_text_file,
-                    self.webhooks, txt.endswith(' discord'))
-            except Exception as e:
-                # type only: exception text can contain token-bearing URLs
-                report = f'Routine send failed: {type(e).__name__}'
-            await self.send(chat_id, report, track=False)
             return
         if txt.startswith('/cancel'):
             await self.cmd_cancel(chat_id, trigger_mid=msg.get('message_id'))
