@@ -267,9 +267,8 @@ def _match_old(new_cells, old_cells):
     return matches, left
 
 
-def _label(kind, old, new):
-    if kind == 'same':
-        return ''
+def _differences(kind, old, new):
+    """(field, name) pairs worth mentioning besides a new day or start time."""
     skip = {'subject', 'start_time'}
     if kind == 'moved' or old['end_time'] != new['end_time']:
         skip.add('periods')
@@ -279,6 +278,13 @@ def _label(kind, old, new):
     # a code-only change matters; alongside other changes it is noise
     if len(diffs) > 1:
         diffs = [d for d in diffs if d[0] != 'subject_code']
+    return diffs
+
+
+def _label(kind, old, new):
+    if kind == 'same':
+        return ''
+    diffs = _differences(kind, old, new)
     detail = ', '.join(f'{name} was {_show(f, old.get(f))}' for f, name in diffs)
     if kind == 'moved':
         day = '' if old['day'] == new['day'] else f"{old['day'][:3]} "
@@ -286,9 +292,53 @@ def _label(kind, old, new):
     return f' [CHANGED: {detail}]'
 
 
+def _tags(c):
+    return ', '.join(t for t in (c['course_type'], c['labGroup']) if t)
+
+
+def _change_line(c):
+    return f"{c['day'][:3]} {_hm(c['start_time'])}-{_hm(c['end_time'])} ({_tags(c)}), {_room(c['room'])}"
+
+
+def _change_blocks(new_cells, matches, removed):
+    """Only what changed, grouped so a shared heading is written once."""
+    groups = {}
+
+    def add(order, title, line):
+        groups.setdefault((order, title), []).append(line)
+
+    ordered = sorted(range(len(new_cells)),
+                     key=lambda i: (_day_rank(new_cells[i]['day']), new_cells[i]['periodIndex']))
+    for i in ordered:
+        c = new_cells[i]
+        kind, old = matches.get(i, ('new', None))
+        if kind == 'new':
+            add(0, f"New: {c['subject']} ({', '.join(c['teachers']) or 'no teacher'})", _change_line(c))
+            continue
+        if kind == 'same':
+            continue
+        detail = ', '.join(f'{name} changed from {_show(f, old.get(f))} to {_show(f, c.get(f))}'
+                           for f, name in _differences(kind, old, c))
+        if kind == 'moved':
+            was = f"was {old['day'][:3]} {_hm(old['start_time'])}" + (f'; {detail}' if detail else '')
+            add(1, f"Moved: {c['subject']}", f'{_change_line(c)} [{was}]')
+        else:
+            add(2, f"Changed: {c['subject']}\n{detail}", _change_line(c))
+    for c in sorted(removed, key=lambda c: (_day_rank(c['day']), c['periodIndex'])):
+        add(3, f"Removed: {c['subject']}",
+            f"{c['day'][:3]} {_hm(c['start_time'])}-{_hm(c['end_time'])} ({_tags(c)})")
+
+    blocks = []
+    for (_, title), lines in sorted(groups.items(), key=lambda g: g[0][0]):
+        blocks.append((title, f'{title}\n\n{lines[0]}', True, '\n\n'))
+        blocks += [(title, line, False, '\n') for line in lines[1:]]
+    return blocks
+
+
 def build_messages(old_cells, new_cells):
-    """The new timetable of each affected day, with what changed marked. Split
-    into several messages, never cut off, if it exceeds the caption limit."""
+    """One affected day: its new timetable with what changed marked. Several
+    days: only the changes (the PDF has the full timetable). Split into several
+    messages, never cut off, if it exceeds the caption limit."""
     matches, removed = _match_old(new_cells, old_cells)
     affected = {c['day'] for c in removed}
     for i, n in enumerate(new_cells):
@@ -298,8 +348,8 @@ def build_messages(old_cells, new_cells):
             if old:
                 affected.add(old['day'])
 
-    blocks = []
-    for day in sorted(affected, key=_day_rank):
+    blocks = _change_blocks(new_cells, matches, removed) if len(affected) > 1 else []
+    for day in sorted(affected, key=_day_rank) if len(affected) == 1 else []:
         title = f'Updated {day} timetable'
         today = sorted((i for i, c in enumerate(new_cells) if c['day'] == day),
                        key=lambda i: (new_cells[i]['start_time'] or '', new_cells[i]['labGroup'] or ''))
@@ -307,7 +357,7 @@ def build_messages(old_cells, new_cells):
         for number, i in enumerate(today, 1):
             c = new_cells[i]
             kind, old = matches.get(i, ('new', None))
-            tags = ', '.join(t for t in (c['course_type'], c['labGroup']) if t)
+            tags = _tags(c)
             entries.append(
                 f"{number}. {_hm(c['start_time'])}-{_hm(c['end_time'])}: {c['subject']} ({tags})\n"
                 f"   {_room(c['room'])} ({', '.join(c['teachers']) or 'no teacher'})"
@@ -319,19 +369,19 @@ def build_messages(old_cells, new_cells):
                  for i, (_, old) in sorted(matches.items())
                  if old['day'] == day and new_cells[i]['day'] != day]
         entries = entries or ['No classes']
-        blocks.append((title, f'{title}\n\n' + entries[0], True))
-        blocks += [(title, text, False) for text in entries[1:] + gone]
+        blocks.append((title, f'{title}\n\n' + entries[0], True, '\n\n'))
+        blocks += [(title, text, False, '\n\n') for text in entries[1:] + gone]
 
     limit = CAPTION_MAX - _tg_len(f'\n\n📎 {PDF_SEND_NAME}')
     messages = ['\n'.join(MESSAGE_HEAD)]
-    for title, block, starts_day in blocks:
-        joined = f'{messages[-1]}\n\n{block}'
+    for title, block, starts_group, gap in blocks:
+        joined = f'{messages[-1]}{gap}{block}'
         if _tg_len(joined) <= limit:
             messages[-1] = joined
         else:
-            # a split in the middle of a day repeats which day it is
-            day_line = '' if starts_day else f'{title} (continued)\n\n'
-            messages.append(f'ROUTINE CHANGED (continued)\n\n{day_line}{block}')
+            # a split in the middle of a group repeats its heading
+            heading = '' if starts_group else f'{title} (continued)\n\n'
+            messages.append(f'ROUTINE CHANGED (continued)\n\n{heading}{block}')
     return messages
 
 
@@ -371,38 +421,54 @@ def generate_pdf(raw_cells, signatories=()):
         for n, t in PERIODS
     )
     body_rows = ''
+    drawn = 0
     for day in days:
         row = f'<tr><td class="day-cell">{day}</td>'
+        today = sorted((c for c in raw_cells if c.get('day') == day), key=lambda c: c.get('periodIndex', 0))
         pi = 0
         while pi < len(PERIODS):
-            matching = [c for c in raw_cells if c.get('day') == day and c.get('periodIndex') == pi]
-            if matching:
-                span = max(c.get('periods', 1) for c in matching)
-                if len(matching) > 1 and all(c.get('course_type') == 'PR' for c in matching):
-                    cards = ''
-                    for c in matching:
-                        room = (c.get('room') or {}).get('name') or f"Room {(c.get('room') or {}).get('room_no', '')}"
-                        grp = f"{c['labGroup']} | " if c.get('labGroup') else ''
-                        inits = ', '.join(get_initials(t['name']) for t in c.get('teachers', []))
-                        cards += (f'<div class="concurrent-card"><div class="subj-name">{(c.get("subject") or {}).get("name", "")}</div>'
-                                  f'<div class="subj-meta">{room} | <span class="badge-group">{grp}</span>{inits} <span class="badge-l">L</span></div></div>')
-                    row += f'<td colspan="{span}" style="background:#f9fafb;padding:2px;height:52px;"><div class="concurrent-container">{cards}</div></td>'
-                else:
-                    c = matching[0]
-                    room = (c.get('room') or {}).get('name') or f"Room {(c.get('room') or {}).get('room_no', '')}"
-                    badge = '<span class="badge-l">L</span>' if c.get('course_type') == 'PR' else ''
-                    inits = ', '.join(get_initials(t['name']) for t in c.get('teachers', []))
-                    grp = f'<span class="badge-group">Group {c["labGroup"]}</span> | ' if c.get('labGroup') else ''
-                    row += (f'<td colspan="{span}" style="padding:2px;height:52px;"><div class="single-cell">'
-                            f'<div class="subj-name">{(c.get("subject") or {}).get("name", "")}</div>'
-                            f'<div class="subj-meta">{room} {badge}</div><div class="subj-teacher">{grp}{inits}</div></div></td>')
-                pi += span
-            else:
-                covered = any(c.get('periodIndex', 0) < pi < c.get('periodIndex', 0) + c.get('periods', 1) for c in raw_cells if c.get('day') == day)
-                if not covered:
-                    row += '<td class="cell-empty"></td>'
+            # grow the cell until it holds every class that overlaps another in it
+            end, cluster = pi + 1, [c for c in today if c.get('periodIndex') == pi]
+            while cluster:
+                reach = max(c['periodIndex'] + (c.get('periods') or 1) for c in cluster)
+                if reach <= end:
+                    break
+                end = reach
+                cluster = [c for c in today if pi <= c.get('periodIndex', -1) < end]
+            if not cluster:
+                row += '<td class="cell-empty"></td>'
                 pi += 1
+                continue
+            span = min(end, len(PERIODS)) - pi
+            drawn += len(cluster)
+            if len(cluster) > 1:
+                cards = ''
+                for c in cluster:
+                    room = (c.get('room') or {}).get('name') or f"Room {(c.get('room') or {}).get('room_no', '')}"
+                    grp = f"{c['labGroup']} | " if c.get('labGroup') else ''
+                    inits = ', '.join(get_initials(t['name']) for t in c.get('teachers', []))
+                    badge = ' <span class="badge-l">L</span>' if c.get('course_type') == 'PR' else ''
+                    # a class that doesn't fill the whole cell shows its own time
+                    when = ''
+                    if (c['periodIndex'], c.get('periods') or 1) != (pi, span):
+                        when = f"{_hm(c.get('start_time'))}-{_hm(c.get('end_time'))} | "
+                    cards += (f'<div class="concurrent-card"><div class="subj-name">{(c.get("subject") or {}).get("name", "")}</div>'
+                              f'<div class="subj-meta">{when}{room} | <span class="badge-group">{grp}</span>{inits}{badge}</div></div>')
+                row += f'<td colspan="{span}" style="background:#f9fafb;padding:2px;height:52px;"><div class="concurrent-container">{cards}</div></td>'
+            else:
+                c = cluster[0]
+                room = (c.get('room') or {}).get('name') or f"Room {(c.get('room') or {}).get('room_no', '')}"
+                badge = '<span class="badge-l">L</span>' if c.get('course_type') == 'PR' else ''
+                inits = ', '.join(get_initials(t['name']) for t in c.get('teachers', []))
+                grp = f'<span class="badge-group">Group {c["labGroup"]}</span> | ' if c.get('labGroup') else ''
+                row += (f'<td colspan="{span}" style="padding:2px;height:52px;"><div class="single-cell">'
+                        f'<div class="subj-name">{(c.get("subject") or {}).get("name", "")}</div>'
+                        f'<div class="subj-meta">{room} {badge}</div><div class="subj-teacher">{grp}{inits}</div></div></td>')
+            pi += span
         body_rows += row + '</tr>'
+    if drawn != len(raw_cells):
+        # better a text-only alert than a timetable with classes silently left out
+        raise ValueError(f'PDF would leave out {len(raw_cells) - drawn} class(es)')
 
     html = f"""<!DOCTYPE html><html><head><meta charset="utf-8"><style>
 @page {{ size: A4 landscape; margin: 6mm 8mm; }}
