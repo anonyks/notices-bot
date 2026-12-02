@@ -34,6 +34,7 @@ UA = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like 
 CHECK_EVERY = 600
 # routine changes rarely, check every 30 min
 ROUTINE_CHECK_EVERY = 1800
+ROUTINE_RATE_LIMIT_WAIT = 3600  # after a 429, give the site a full hour
 
 
 # simple health check server for Render
@@ -928,6 +929,9 @@ async def routine_loop():
             print(f'[ROUTINE] error: {exc_str(e)}')
             # same Telegram-only operator notice the other scrapers use
             await notify_scrape_error('routine', exc_str(e))
+            if isinstance(e, httpx.HTTPStatusError) and e.response.status_code == 429:
+                await asyncio.sleep(ROUTINE_RATE_LIMIT_WAIT)
+                continue
         await asyncio.sleep(ROUTINE_CHECK_EVERY)
 
 
