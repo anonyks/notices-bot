@@ -1075,10 +1075,26 @@ async def run():
             await asyncio.sleep(CHECK_EVERY)
 
 
+def _portal_discord_text(text):
+    # escape like other notices, but leave the link line alone so it stays clickable
+    return '\n'.join(
+        line if line.startswith('https://') else discord_escape(line)
+        for line in text.split('\n'))
+
+
 async def portal_loop():
-    """Personal portal notifications: Telegram only, one chat, never Discord."""
+    """Portal notifications: one Telegram chat, plus Discord when on Render.
+    Running locally never posts to Discord. Mentions are disabled by send_discord."""
     chat_id = (os.getenv('PORTAL_CHAT_ID') or '').strip() or (str(tg_chat_ids[0]) if tg_chat_ids else '')
-    await portal.loop(send_telegram, chat_id, tg_token)
+    targets = [('telegram', lambda text: send_telegram(chat_id, text, []))] if chat_id else []
+    if os.getenv('RENDER'):
+        for hook in (w1, w2):
+            if hook:
+                targets.append((
+                    'discord:' + routine.webhook_id(hook),
+                    lambda text, hook=hook: send_discord(hook, _portal_discord_text(text), []),
+                ))
+    await portal.loop(targets, tg_token)
 
 
 async def keepalive_loop():

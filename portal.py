@@ -1,4 +1,4 @@
-"""Forward portal.tcioe.edu.np notifications to Telegram.
+"""Forward portal.tcioe.edu.np notifications to Telegram (and Discord on Render).
 
 The portal has no public API: its page calls a Next.js server action
 ("fetchNotifications") with your login session. We do the same call, and
@@ -212,10 +212,14 @@ def format_notification(n):
 
 # ---- loop ----
 
-async def loop(send, chat_id, secret):
-    """send(chat_id, text, files) -> 'sent' | 'retry' | 'unsure'."""
+async def loop(targets, secret):
+    """targets: [(name, send)], send(text) -> 'sent' | 'retry' | 'unsure'.
+
+    The first target is the private one and also gets the session warnings.
+    Each target keeps its own sent list, so a newly added one gets the whole
+    current list without the others receiving it twice."""
     configured = (os.getenv('PORTAL_COOKIE') or '').strip()
-    if not configured or not chat_id:
+    if not configured or not targets:
         print('[PORTAL] off (PORTAL_COOKIE not set)')
         while True:
             await asyncio.sleep(3600)
@@ -236,30 +240,35 @@ async def loop(send, chat_id, secret):
                 before = cookie_header(jar)
                 items = await fetch_notifications(client, jar)
                 warned = False
-                # nothing saved yet means everything listed, old ones too, gets sent
-                seen = list(state.get('seen') or [])
-                for n in reversed(items):  # oldest first
-                    nid = str(n.get('id'))
-                    if nid in seen:
-                        continue
-                    if await send(chat_id, format_notification(n), []) != 'retry':
-                        seen.append(nid)
-                        print(f'[PORTAL] sent {nid}')
-                    await asyncio.sleep(1)  # stay under Telegram's rate limit
+                # nothing saved for a target means everything listed, old ones too
+                sent = dict(state.get('sent') or {})
+                if 'seen' in state:  # state written before there were several targets
+                    sent.setdefault(targets[0][0], state['seen'])
+                for name, send in targets:
+                    done = list(sent.get(name) or [])
+                    for n in reversed(items):  # oldest first
+                        nid = str(n.get('id'))
+                        if nid in done:
+                            continue
+                        if await send(format_notification(n)) != 'retry':
+                            done.append(nid)
+                            print(f'[PORTAL] {name.split(":")[0]}: sent {nid}')
+                        await asyncio.sleep(1)  # stay under the rate limits
+                    sent[name] = done[-SEEN_MAX:]
                 changed = cookie_header(jar) != before
-                if changed or seen != state.get('seen') or state.get('from') != fingerprint:
+                if changed or sent != state.get('sent') or state.get('from') != fingerprint:
                     state = {
                         'from': fingerprint,
                         'cookie': seal(cookie_header(jar), secret),
-                        'seen': seen[-SEEN_MAX:],
+                        'sent': sent,
                     }
                     store.save_portal_state(state)
             except SessionExpired:
                 print('[PORTAL] session expired')
                 if not warned:
-                    warned = await send(chat_id, (
+                    warned = await targets[0][1](
                         'Portal session expired. Sign in to the portal again and '
-                        'update PORTAL_COOKIE on Render.'), []) != 'retry'
+                        'update PORTAL_COOKIE on Render.') != 'retry'
             except Exception as e:
                 print(f'[PORTAL] error: {type(e).__name__}: {str(e)[:200]}')
             await asyncio.sleep(CHECK_EVERY)
