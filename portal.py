@@ -270,7 +270,9 @@ async def loop(targets, secret):
                         done = (done + [nid])[-SEEN_MAX:]
                         sent[name] = done
                         print(f'[PORTAL] {name.split(":")[0]}: sent {nid}')
-                        remember()  # save at once so a redeploy can't repeat it
+                        remember()
+                        # upload now: a redeploy inside the debounce window would resend
+                        await asyncio.to_thread(store.flush_gist_backup)
                         await asyncio.sleep(2)  # stay under the rate limits
                     sent[name] = done
                 if (cookie_header(jar) != before or sent != state.get('sent')
