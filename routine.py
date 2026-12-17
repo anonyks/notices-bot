@@ -12,6 +12,7 @@ import httpx
 
 from weasyprint import HTML
 
+import proxy_pool
 import store
 
 ROUTINE_URL = 'https://routine.tcioe.edu.np/api/get-routine'
@@ -69,7 +70,7 @@ async def get_with_retry(client, url, timeout=FETCH_TIMEOUT, waits=(FETCH_RETRY_
     for attempt in range(len(waits) + 1):
         last = attempt == len(waits)
         try:
-            r = await client.get(url, timeout=timeout, **kwargs)
+            r = await proxy_pool.send(client, 'GET', url, direct_first=True, timeout=timeout, **kwargs)
         except httpx.TransportError as e:
             if last:
                 raise

@@ -17,6 +17,7 @@ import store
 import dates_npt as dn
 import routine
 import portal
+import proxy_pool
 from media_compress import fit_discord_attachment, DISCORD_SOFT_MAX
 from tg_bot import (
     TgMenu,
@@ -135,7 +136,6 @@ if not w1 and not w2:
 
 offset = 0
 http = None
-discord_proxies = []  # proxy URLs from DISCORD_PROXIES, loaded at startup
 menu = None
 discord_lock = asyncio.Lock()
 discord_cooldown_until = 0.0
@@ -336,7 +336,7 @@ async def _test_routine():
 async def get_notice_attachments(url):
     """PDFs + images from the notice body only (not page chrome / other notices)."""
     try:
-        r = await http.get(url, headers={'User-Agent': UA}, timeout=10)
+        r = await proxy_pool.send(http, 'GET', url, direct_first=True, headers={'User-Agent': UA}, timeout=10)
         r.raise_for_status()
         s = BeautifulSoup(r.content, 'html.parser')
         # exam.ioe detail body; never scan whole page (logos, sidebar, highlights)
@@ -423,39 +423,9 @@ def _attachments_from_medias(medias):
     return prefer_pdf_over_images(out)
 
 
-_discord_proxy_i = 0
-
-
-def _load_discord_proxies():
-    """DISCORD_PROXIES: proxy URLs separated by commas, spaces or new lines.
-    Values hold passwords, so they are never printed."""
-    global discord_proxies
-    raw = os.getenv('DISCORD_PROXIES') or ''
-    discord_proxies = [p for p in re.split(r'[\s,]+', raw) if p.startswith(('http://', 'https://'))]
-    print(f'discord proxies: {len(discord_proxies)} available' if discord_proxies
-          else 'discord proxies: none set, sending direct')
-
-
 async def _discord_request(method, url, **kwargs):
-    """Discord only: rotate through the loaded proxies, direct if none work."""
-    global _discord_proxy_i
-    proxies = list(discord_proxies)
-    for _ in range(len(proxies)):
-        proxy = proxies[_discord_proxy_i % len(proxies)]
-        _discord_proxy_i += 1
-        try:
-            # a short-lived client per try: the next request then gets the
-            # next proxy in the list, no shared keep-alive connection
-            async with httpx.AsyncClient(
-                    proxy=proxy, follow_redirects=True,
-                    limits=httpx.Limits(max_keepalive_connections=0)) as client:
-                return await client.request(method, url, **kwargs)
-        # all three mean the request never reached Discord, so resending is safe
-        except (httpx.ProxyError, httpx.ConnectError, httpx.ConnectTimeout) as e:
-            print(f'discord proxy failed ({type(e).__name__}), trying the next one')
-    if proxies:
-        print('discord: every proxy failed, sending direct')
-    return await http.request(method, url, **kwargs)
+    """Discord is the one that rejects Render's IP, so proxies go first, direct last."""
+    return await proxy_pool.send(http, method, url, **kwargs)
 
 
 async def _discord_post(url, *, json=None, data=None, files=None, timeout=30, tries=3):
@@ -521,7 +491,7 @@ def _combine(results):
 
 async def _download_media(url, timeout):
     try:
-        r = await http.get(url, headers={'User-Agent': UA}, timeout=timeout)
+        r = await proxy_pool.send(http, 'GET', url, direct_first=True, headers={'User-Agent': UA}, timeout=timeout)
         if r.status_code == 200:
             return r.content
         print(f'media download HTTP {r.status_code}: {url}')
@@ -1169,7 +1139,7 @@ async def _supervised(name, coro_fn):
 
 async def main():
     global http, menu
-    _load_discord_proxies()
+    proxy_pool.load()
     async with httpx.AsyncClient(follow_redirects=True) as client:
         http = client
         menu = TgMenu(

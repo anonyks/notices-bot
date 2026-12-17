@@ -1,0 +1,119 @@
+"""Outbound requests that rotate through proxies when something blocks them.
+
+Proxies come from the DISCORD_PROXIES (or PROXIES) environment variable:
+URLs like http://user:pass@host:port, separated by commas, spaces or new
+lines. They hold passwords, so a proxy is only ever printed as "proxy 3/26".
+
+send() tries another IP when:
+  - the proxy itself fails (bad login, out of data, refused, unreachable)
+  - the target answers 402, 403, 407 or 429 (blocked or rate limited)
+It never resends a POST/PATCH/DELETE that may already have reached the
+target (read timeouts, 5xx), so nothing gets posted twice.
+"""
+import os
+import re
+import time
+
+import httpx
+
+TRY_MAX = 5  # proxies tried for one request
+RETRY_STATUS = {402, 403, 407, 429}
+PROXY_COOLDOWN = 900  # seconds a proxy rests after it failed to connect or log in
+LIMIT_COOLDOWN = 120  # seconds it rests after the target blocked or limited it
+
+_proxies = []
+_next = 0
+_resting = {}  # proxy -> time.monotonic() when it may be used again
+
+
+def load():
+    global _proxies
+    raw = os.getenv('DISCORD_PROXIES') or os.getenv('PROXIES') or ''
+    _proxies = list(dict.fromkeys(
+        p for p in re.split(r'[\s,]+', raw) if p.startswith(('http://', 'https://'))))
+    print(f'[PROXY] {len(_proxies)} available' if _proxies else '[PROXY] none set, sending direct')
+    return len(_proxies)
+
+
+def count():
+    return len(_proxies)
+
+
+def _pick():
+    """Up to TRY_MAX proxies in rotation order, rested ones first."""
+    global _next
+    now = time.monotonic()
+    ready = [p for p in _proxies if _resting.get(p, 0) <= now]
+    pool = ready or list(_proxies)  # all resting: try them anyway
+    picked = []
+    for _ in range(min(TRY_MAX, len(pool))):
+        picked.append(pool[_next % len(pool)])
+        _next += 1
+    return list(dict.fromkeys(picked))
+
+
+def _may_resend(method, exc):
+    # these mean the request never reached the target, so resending is safe
+    if isinstance(exc, (httpx.ProxyError, httpx.ConnectError, httpx.ConnectTimeout)):
+        return True
+    # a read-only request is harmless to repeat
+    return method.upper() in ('GET', 'HEAD') and isinstance(exc, httpx.TransportError)
+
+
+async def send(direct, method, url, *, direct_first=False, **kwargs):
+    """direct: the normal httpx client. direct_first=True for sites that work
+    without a proxy (try those directly, proxies only if blocked)."""
+    follow = kwargs.pop('follow_redirects', direct.follow_redirects)
+    last_resp = None
+    last_exc = None
+
+    async def go_direct():
+        return await direct.request(method, url, follow_redirects=follow, **kwargs)
+
+    if direct_first or not _proxies:
+        try:
+            r = await go_direct()
+        except httpx.TransportError as e:
+            if not _proxies or not _may_resend(method, e):
+                raise
+            last_exc = e
+        else:
+            if not _proxies or r.status_code not in RETRY_STATUS:
+                return r
+            last_resp = r
+            print(f'[PROXY] direct got HTTP {r.status_code}, trying proxies')
+
+    picked = _pick()
+    for proxy in picked:
+        label = f'proxy {_proxies.index(proxy) + 1}/{len(_proxies)}'
+        try:
+            async with httpx.AsyncClient(
+                    proxy=proxy, follow_redirects=follow,
+                    limits=httpx.Limits(max_keepalive_connections=0)) as client:
+                r = await client.request(method, url, **kwargs)
+        except httpx.TransportError as e:
+            if not _may_resend(method, e):
+                raise
+            _resting[proxy] = time.monotonic() + PROXY_COOLDOWN
+            last_exc = e
+            print(f'[PROXY] {label} failed ({type(e).__name__}), next')
+            continue
+        if r.status_code in RETRY_STATUS:
+            _resting[proxy] = time.monotonic() + LIMIT_COOLDOWN
+            last_resp = r
+            print(f'[PROXY] {label} got HTTP {r.status_code}, next')
+            continue
+        _resting.pop(proxy, None)
+        return r
+
+    # nothing worked through a proxy: one direct attempt if we haven't made it yet
+    if not direct_first:
+        try:
+            return await go_direct()
+        except httpx.TransportError:
+            if last_resp is not None:
+                return last_resp
+            raise
+    if last_resp is not None:
+        return last_resp
+    raise last_exc or httpx.ConnectError('no proxy worked')
