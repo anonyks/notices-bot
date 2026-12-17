@@ -25,6 +25,7 @@ SESSION = '__Secure-authjs.session-token'
 KEEP_COOKIES = (SESSION, 'portal_device', 'portal_device_synced')
 CHECK_EVERY = 3600  # hourly; each check also renews the 3-day session
 SEEN_MAX = 500
+RETRY_EVERY = 600  # when a send is still waiting
 UA = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/150.0.0.0 Safari/537.36'
 
 _action_id = None
@@ -236,6 +237,7 @@ async def loop(targets, secret):
 
     async with httpx.AsyncClient(timeout=30, follow_redirects=False) as client:
         while True:
+            pending = False
             try:
                 before = cookie_header(jar)
                 items = await fetch_notifications(client, jar)
@@ -244,25 +246,36 @@ async def loop(targets, secret):
                 sent = dict(state.get('sent') or {})
                 if 'seen' in state:  # state written before there were several targets
                     sent.setdefault(targets[0][0], state['seen'])
+                pending = False
+
+                def remember():
+                    nonlocal state
+                    state = {
+                        'from': fingerprint,
+                        'cookie': seal(cookie_header(jar), secret),
+                        'sent': {k: list(v) for k, v in sent.items()},
+                    }
+                    store.save_portal_state(state)
+
                 for name, send in targets:
                     done = list(sent.get(name) or [])
                     for n in reversed(items):  # oldest first
                         nid = str(n.get('id'))
                         if nid in done:
                             continue
-                        if await send(format_notification(n)) != 'retry':
-                            done.append(nid)
-                            print(f'[PORTAL] {name.split(":")[0]}: sent {nid}')
-                        await asyncio.sleep(1)  # stay under the rate limits
-                    sent[name] = done[-SEEN_MAX:]
-                changed = cookie_header(jar) != before
-                if changed or sent != state.get('sent') or state.get('from') != fingerprint:
-                    state = {
-                        'from': fingerprint,
-                        'cookie': seal(cookie_header(jar), secret),
-                        'sent': sent,
-                    }
-                    store.save_portal_state(state)
+                        if await send(format_notification(n)) == 'retry':
+                            # rate limited or down: leave the rest, keep their order
+                            pending = True
+                            break
+                        done = (done + [nid])[-SEEN_MAX:]
+                        sent[name] = done
+                        print(f'[PORTAL] {name.split(":")[0]}: sent {nid}')
+                        remember()  # save at once so a redeploy can't repeat it
+                        await asyncio.sleep(2)  # stay under the rate limits
+                    sent[name] = done
+                if (cookie_header(jar) != before or sent != state.get('sent')
+                        or state.get('from') != fingerprint):
+                    remember()
             except SessionExpired:
                 print('[PORTAL] session expired')
                 if not warned:
@@ -271,7 +284,7 @@ async def loop(targets, secret):
                         'update PORTAL_COOKIE on Render.') != 'retry'
             except Exception as e:
                 print(f'[PORTAL] error: {type(e).__name__}: {str(e)[:200]}')
-            await asyncio.sleep(CHECK_EVERY)
+            await asyncio.sleep(RETRY_EVERY if pending else CHECK_EVERY)
 
 
 # ---- command line helpers ----
