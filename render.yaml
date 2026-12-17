@@ -17,6 +17,8 @@ services:
         sync: false
       - key: STATE_GIST_ID
         sync: false
+      - key: DISCORD_PROXIES
+        sync: false
       - key: PORTAL_COOKIE
         sync: false
       - key: PORTAL_CHAT_ID

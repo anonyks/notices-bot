@@ -135,6 +135,7 @@ if not w1 and not w2:
 
 offset = 0
 http = None
+discord_proxies = []  # proxy URLs from DISCORD_PROXIES, loaded at startup
 menu = None
 discord_lock = asyncio.Lock()
 discord_cooldown_until = 0.0
@@ -422,6 +423,41 @@ def _attachments_from_medias(medias):
     return prefer_pdf_over_images(out)
 
 
+_discord_proxy_i = 0
+
+
+def _load_discord_proxies():
+    """DISCORD_PROXIES: proxy URLs separated by commas, spaces or new lines.
+    Values hold passwords, so they are never printed."""
+    global discord_proxies
+    raw = os.getenv('DISCORD_PROXIES') or ''
+    discord_proxies = [p for p in re.split(r'[\s,]+', raw) if p.startswith(('http://', 'https://'))]
+    print(f'discord proxies: {len(discord_proxies)} available' if discord_proxies
+          else 'discord proxies: none set, sending direct')
+
+
+async def _discord_request(method, url, **kwargs):
+    """Discord only: rotate through the loaded proxies, direct if none work."""
+    global _discord_proxy_i
+    proxies = list(discord_proxies)
+    for _ in range(len(proxies)):
+        proxy = proxies[_discord_proxy_i % len(proxies)]
+        _discord_proxy_i += 1
+        try:
+            # a short-lived client per try: the next request then gets the
+            # next proxy in the list, no shared keep-alive connection
+            async with httpx.AsyncClient(
+                    proxy=proxy, follow_redirects=True,
+                    limits=httpx.Limits(max_keepalive_connections=0)) as client:
+                return await client.request(method, url, **kwargs)
+        # all three mean the request never reached Discord, so resending is safe
+        except (httpx.ProxyError, httpx.ConnectError, httpx.ConnectTimeout) as e:
+            print(f'discord proxy failed ({type(e).__name__}), trying the next one')
+    if proxies:
+        print('discord: every proxy failed, sending direct')
+    return await http.request(method, url, **kwargs)
+
+
 async def _discord_post(url, *, json=None, data=None, files=None, timeout=30, tries=3):
     """Retry webhook posts with a one-at-a-time queue and rate-limit cooldown."""
     global discord_cooldown_until
@@ -450,7 +486,8 @@ async def _discord_post(url, *, json=None, data=None, files=None, timeout=30, tr
                 print(f'discord: cooldown {wait:.1f}s')
                 await asyncio.sleep(wait)
 
-            last = await http.post(url, json=json, data=data, files=files, timeout=timeout)
+            last = await _discord_request(
+                'POST', url, json=json, data=data, files=files, timeout=timeout)
             if last.status_code != 429:
                 return last
 
@@ -676,8 +713,8 @@ async def send_discord_text_file(caption, file_bytes=None, filename=None, reply_
 async def edit_discord_message(webhook_url, message_id, content):
     try:
         base = webhook_url.split('?')[0]
-        r = await http.patch(
-            f'{base}/messages/{message_id}',
+        r = await _discord_request(
+            'PATCH', f'{base}/messages/{message_id}',
             json={'content': discord_escape(content or '')[:2000]},
             timeout=15,
         )
@@ -690,7 +727,7 @@ async def edit_discord_message(webhook_url, message_id, content):
 async def delete_discord_message(webhook_url, message_id):
     try:
         base = webhook_url.split('?')[0]
-        r = await http.delete(f'{base}/messages/{message_id}', timeout=15)
+        r = await _discord_request('DELETE', f'{base}/messages/{message_id}', timeout=15)
         return r.status_code in (200, 204)
     except Exception as e:
         print(f'discord delete error: {e}')
@@ -1132,6 +1169,7 @@ async def _supervised(name, coro_fn):
 
 async def main():
     global http, menu
+    _load_discord_proxies()
     async with httpx.AsyncClient(follow_redirects=True) as client:
         http = client
         menu = TgMenu(
