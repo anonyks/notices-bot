@@ -23,7 +23,7 @@ from tg_bot import with_top_gap
 BASE = 'https://portal.tcioe.edu.np'
 SESSION = '__Secure-authjs.session-token'
 KEEP_COOKIES = (SESSION, 'portal_device', 'portal_device_synced')
-CHECK_EVERY = 600
+CHECK_EVERY = 3600  # hourly; each check also renews the 3-day session
 SEEN_MAX = 500
 UA = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/150.0.0.0 Safari/537.36'
 
