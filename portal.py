@@ -1,0 +1,309 @@
+"""Forward portal.tcioe.edu.np notifications to Telegram.
+
+The portal has no public API: its page calls a Next.js server action
+("fetchNotifications") with your login session. We do the same call, and
+never touch the "mark read" actions.
+
+    python3 portal.py cookie file.har | pbcopy    # value for PORTAL_COOKIE
+    PORTAL_COOKIE=... python3 portal.py check     # list only, sends nothing
+"""
+import asyncio
+import base64
+import hashlib
+import json
+import os
+import re
+import sys
+
+import httpx
+
+import store
+from tg_bot import with_top_gap
+
+BASE = 'https://portal.tcioe.edu.np'
+SESSION = '__Secure-authjs.session-token'
+KEEP_COOKIES = (SESSION, 'portal_device', 'portal_device_synced')
+CHECK_EVERY = 600
+SEEN_MAX = 500
+UA = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/150.0.0.0 Safari/537.36'
+
+_action_id = None
+
+
+class SessionExpired(Exception):
+    pass
+
+
+# ---- cookie handling ----
+
+def parse_cookies(text):
+    out = {}
+    for part in (text or '').split(';'):
+        name, sep, value = part.strip().partition('=')
+        # large auth.js sessions are split into name.0, name.1
+        if sep and (name in KEEP_COOKIES or name.startswith(SESSION + '.')):
+            out[name] = value
+    return out
+
+
+def cookie_header(jar):
+    return '; '.join(f'{k}={v}' for k, v in jar.items())
+
+
+def _keystream(key, nonce, length):
+    out = b''
+    counter = 0
+    while len(out) < length:
+        out += hashlib.sha256(key + nonce + counter.to_bytes(4, 'big')).digest()
+        counter += 1
+    return out[:length]
+
+
+def seal(text, secret):
+    """The renewed session is kept in the state Gist, so don't store it readable."""
+    data = text.encode()
+    nonce = os.urandom(16)
+    stream = _keystream(hashlib.sha256(secret.encode()).digest(), nonce, len(data))
+    return base64.b64encode(nonce + bytes(a ^ b for a, b in zip(data, stream))).decode()
+
+
+def unseal(blob, secret):
+    try:
+        raw = base64.b64decode(blob)
+        nonce, data = raw[:16], raw[16:]
+        stream = _keystream(hashlib.sha256(secret.encode()).digest(), nonce, len(data))
+        return bytes(a ^ b for a, b in zip(data, stream)).decode()
+    except Exception:
+        return ''
+
+
+def _absorb(jar, response):
+    """Keep the renewed session cookie the portal hands back."""
+    for header in response.headers.get_list('set-cookie'):
+        name, sep, value = header.split(';', 1)[0].partition('=')
+        name = name.strip()
+        if not sep or not (name in KEEP_COOKIES or name.startswith(SESSION + '.')):
+            continue
+        if value and value != '""':
+            jar[name] = value
+        else:
+            jar.pop(name, None)
+
+
+# ---- the server action ----
+
+def parse_flight(raw):
+    """Parse a React server action reply (bytes) and return the action's result."""
+    rows = {}
+    i = 0
+    while i < len(raw):
+        colon = raw.find(b':', i)
+        if colon < 0:
+            break
+        key = raw[i:colon].decode()
+        i = colon + 1
+        if raw[i:i + 1] == b'T':
+            # long strings: T<hex byte length>,<bytes> with no newline after
+            comma = raw.index(b',', i)
+            end = comma + 1 + int(raw[i + 1:comma], 16)
+            rows[key] = raw[comma + 1:end].decode('utf-8', 'replace')
+            i = end
+            continue
+        end = raw.find(b'\n', i)
+        end = len(raw) if end < 0 else end
+        try:
+            rows[key] = json.loads(raw[i:end])
+        except ValueError:
+            pass
+        i = end + 1
+
+    def resolve(value):
+        if isinstance(value, dict):
+            return {k: resolve(v) for k, v in value.items()}
+        if isinstance(value, list):
+            return [resolve(v) for v in value]
+        if isinstance(value, str) and value.startswith('$'):
+            if value.startswith('$$'):
+                return value[1:]
+            if value == '$undefined':
+                return None
+            ref = value[1:].lstrip('@')
+            if ref in rows:
+                return resolve(rows[ref])
+        return value
+
+    head = rows.get('0')
+    if not isinstance(head, dict) or 'a' not in head:
+        raise ValueError('unexpected reply from the portal')
+    return resolve(head['a'])
+
+
+async def _get(client, jar, path):
+    r = await client.get(BASE + path, headers={'Cookie': cookie_header(jar), 'User-Agent': UA})
+    if r.status_code in (301, 302, 303, 307, 308, 401):
+        raise SessionExpired()
+    r.raise_for_status()
+    _absorb(jar, r)
+    return r
+
+
+async def _find_action_id(client, jar):
+    """The action id changes on every portal deploy, so look it up by name."""
+    page = (await _get(client, jar, '/dashboard')).text
+    pattern = re.compile(r'createServerReference\)\("([0-9a-f]{30,})"[^)]{0,200}?"fetchNotifications"\)')
+    for src in dict.fromkeys(re.findall(r'/_next/static/chunks/[^"\'\\ ]+?\.js', page)):
+        r = await client.get(BASE + src, headers={'User-Agent': UA})
+        found = pattern.search(r.text) if r.status_code == 200 else None
+        if found:
+            return found.group(1)
+    raise ValueError('fetchNotifications not found on the portal')
+
+
+async def fetch_notifications(client, jar):
+    global _action_id
+    # this call is what renews the session
+    session = (await _get(client, jar, '/api/auth/session')).json()
+    if not session or not session.get('user'):
+        raise SessionExpired()
+    for attempt in (1, 2):
+        if not _action_id:
+            _action_id = await _find_action_id(client, jar)
+        r = await client.post(BASE + '/dashboard', content='[]', headers={
+            'Cookie': cookie_header(jar),
+            'User-Agent': UA,
+            'Accept': 'text/x-component',
+            'Content-Type': 'text/plain;charset=UTF-8',
+            'Next-Action': _action_id,
+            'Origin': BASE,
+            'Referer': BASE + '/dashboard',
+        })
+        if r.status_code == 404 and attempt == 1:
+            _action_id = None  # portal was redeployed
+            continue
+        if r.status_code in (301, 302, 303, 307, 308, 401):
+            raise SessionExpired()
+        r.raise_for_status()
+        _absorb(jar, r)
+        result = parse_flight(r.content)
+        if not isinstance(result, dict) or not isinstance(result.get('notifications'), list):
+            raise SessionExpired()
+        return result['notifications']
+
+
+def format_notification(n):
+    body = (n.get('body') or '').replace('\r\n', '\n')
+    # posts are written in markdown; drop the markers Telegram would show raw
+    body = re.sub(r'\*\*|__|^#{1,6}\s+', '', body, flags=re.M).strip()
+    if len(body) > 1500:
+        body = body[:1500].rstrip() + '...'
+    title = str(n.get('title') or '').strip() or '(no title)'
+    link = n.get('link') or ''
+    if link.startswith('/'):
+        link = BASE + link
+    # same layout as the bot's other notices
+    header = '📝 ASSIGNMENT' if title.lower().startswith('new assignment') else 'GENERAL NOTICE'
+    lines = [header, '━━━━━━━━━━━━━━━━', title]
+    if body:
+        lines += ['', body]
+    if link:
+        lines += ['', link]
+    return with_top_gap('\n'.join(lines))
+
+
+# ---- loop ----
+
+async def loop(send, chat_id, secret):
+    """send(chat_id, text, files) -> 'sent' | 'retry' | 'unsure'."""
+    configured = (os.getenv('PORTAL_COOKIE') or '').strip()
+    if not configured or not chat_id:
+        print('[PORTAL] off (PORTAL_COOKIE not set)')
+        while True:
+            await asyncio.sleep(3600)
+
+    fingerprint = hashlib.sha256(configured.encode()).hexdigest()[:16]
+    state = store.load_portal_state()
+    # a newly pasted PORTAL_COOKIE wins over the renewed one we stored
+    stored = unseal(state.get('cookie') or '', secret) if state.get('from') == fingerprint else ''
+    jar = parse_cookies(stored or configured)
+    if not any(k.startswith(SESSION) for k in jar):
+        print('[PORTAL] PORTAL_COOKIE has no session token')
+    print(f'[PORTAL] checking every {CHECK_EVERY // 60} min')
+    warned = False
+
+    async with httpx.AsyncClient(timeout=30, follow_redirects=False) as client:
+        while True:
+            try:
+                before = cookie_header(jar)
+                items = await fetch_notifications(client, jar)
+                warned = False
+                # nothing saved yet means everything listed, old ones too, gets sent
+                seen = list(state.get('seen') or [])
+                for n in reversed(items):  # oldest first
+                    nid = str(n.get('id'))
+                    if nid in seen:
+                        continue
+                    if await send(chat_id, format_notification(n), []) != 'retry':
+                        seen.append(nid)
+                        print(f'[PORTAL] sent {nid}')
+                    await asyncio.sleep(1)  # stay under Telegram's rate limit
+                changed = cookie_header(jar) != before
+                if changed or seen != state.get('seen') or state.get('from') != fingerprint:
+                    state = {
+                        'from': fingerprint,
+                        'cookie': seal(cookie_header(jar), secret),
+                        'seen': seen[-SEEN_MAX:],
+                    }
+                    store.save_portal_state(state)
+            except SessionExpired:
+                print('[PORTAL] session expired')
+                if not warned:
+                    warned = await send(chat_id, (
+                        'Portal session expired. Sign in to the portal again and '
+                        'update PORTAL_COOKIE on Render.'), []) != 'retry'
+            except Exception as e:
+                print(f'[PORTAL] error: {type(e).__name__}: {str(e)[:200]}')
+            await asyncio.sleep(CHECK_EVERY)
+
+
+# ---- command line helpers ----
+
+def cookie_from_har(path):
+    with open(path, encoding='utf-8') as f:
+        entries = json.load(f)['log']['entries']
+    jar = {}
+    for e in entries:
+        if not e['request']['url'].startswith(BASE + '/'):
+            continue
+        for c in e['request'].get('cookies', []):
+            if c['name'] in KEEP_COOKIES or c['name'].startswith(SESSION + '.'):
+                jar[c['name']] = c['value']
+        for h in e['response']['headers']:
+            if h['name'].lower() != 'set-cookie':
+                continue
+            for line in h['value'].split('\n'):
+                name, sep, value = line.split(';', 1)[0].partition('=')
+                if sep and value and (name in KEEP_COOKIES or name.startswith(SESSION + '.')):
+                    jar[name] = value
+    return cookie_header(jar)
+
+
+async def _check():
+    jar = parse_cookies(os.getenv('PORTAL_COOKIE') or '')
+    async with httpx.AsyncClient(timeout=30, follow_redirects=False) as client:
+        try:
+            items = await fetch_notifications(client, jar)
+        except SessionExpired:
+            print('session expired or cookie incomplete')
+            return
+    print(f'{len(items)} notifications, nothing sent:')
+    for n in items:
+        print('-', n.get('id'), n.get('title'))
+
+
+if __name__ == '__main__':
+    if sys.argv[1:2] == ['cookie'] and len(sys.argv) == 3:
+        sys.stdout.write(cookie_from_har(sys.argv[2]))
+    elif sys.argv[1:2] == ['check']:
+        asyncio.run(_check())
+    else:
+        print(__doc__)

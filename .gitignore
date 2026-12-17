@@ -30,3 +30,4 @@ Thumbs.db
 # Test files
 test_*.py
 *.har
+portal_state.json

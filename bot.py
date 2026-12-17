@@ -16,6 +16,7 @@ from dotenv import load_dotenv
 import store
 import dates_npt as dn
 import routine
+import portal
 from media_compress import fit_discord_attachment, DISCORD_SOFT_MAX
 from tg_bot import (
     TgMenu,
@@ -1074,6 +1075,12 @@ async def run():
             await asyncio.sleep(CHECK_EVERY)
 
 
+async def portal_loop():
+    """Personal portal notifications: Telegram only, one chat, never Discord."""
+    chat_id = (os.getenv('PORTAL_CHAT_ID') or '').strip() or (str(tg_chat_ids[0]) if tg_chat_ids else '')
+    await portal.loop(send_telegram, chat_id, tg_token)
+
+
 async def keepalive_loop():
     """Hit our public URL on a timer so Render free tier stays awake."""
     url = (health_ping_url or '').rstrip('/') + '/'
@@ -1127,6 +1134,7 @@ async def main():
             _supervised('SCHEDULE', scheduled_loop),
             _supervised('HEALTH', keepalive_loop),
             _supervised('ROUTINE', routine_loop),
+            _supervised('PORTAL', portal_loop),
         )
 
 

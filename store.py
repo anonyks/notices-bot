@@ -58,6 +58,29 @@ def save_routine_state(data):
     schedule_gist_backup()
 
 
+def portal_path():
+    return data_dir() / 'portal_state.json'
+
+
+def load_portal_state():
+    path = portal_path()
+    if not path.exists():
+        return {}
+    try:
+        data = json.loads(path.read_text(encoding='utf-8'))
+        return data if isinstance(data, dict) else {}
+    except Exception as e:
+        print(f'[STORE] portal state read error: {e}')
+        return {}
+
+
+def save_portal_state(data):
+    path = portal_path()
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps(data or {}, ensure_ascii=False, indent=2), encoding='utf-8')
+    schedule_gist_backup()
+
+
 def _load_reminder_state():
     """One gist-backed file: day + optional telegram/discord reminder message refs."""
     path = reminder_path()
@@ -297,6 +320,7 @@ def _snapshot():
         # single reminder blob (day + message refs) — kept in gist
         'reminder': st,
         'routine': load_routine_state() or {},
+        'portal': load_portal_state(),
         # legacy keys for older gist restores
         'reminder_day': st.get('day') or '',
         'reminder_posts': {
@@ -331,6 +355,9 @@ def _apply_snapshot(data):
     routine = data.get('routine')
     if isinstance(routine, dict) and routine:
         save_routine_state(routine)
+    portal = data.get('portal')
+    if isinstance(portal, dict) and portal:
+        save_portal_state(portal)
     return True
 
 
@@ -357,6 +384,7 @@ def _migrate_cwd_files():
         'posted.txt',
         'reminder_sent_day.txt',
         'routine_state.json',
+        'portal_state.json',
     ):
         src = cwd / name
         dst = d / name
