@@ -38,12 +38,38 @@ class SessionExpired(Exception):
 
 # ---- cookie handling ----
 
+def _wanted(name):
+    # large auth.js sessions are split into name.0, name.1
+    return name in KEEP_COOKIES or name.startswith(SESSION + '.')
+
+
 def parse_cookies(text):
+    """PORTAL_COOKIE as a 'name=value; name=value' string, or as JSON: a cookie
+    export (list of {"name", "value"} objects) or a {"name": "value"} object."""
+    text = (text or '').strip()
     out = {}
-    for part in (text or '').split(';'):
+    if text[:1] in '[{':
+        try:
+            data = json.loads(text)
+        except ValueError:
+            data = None
+        if isinstance(data, dict) and isinstance(data.get('cookies'), list):
+            data = data['cookies']
+        if isinstance(data, dict):
+            data = [{'name': k, 'value': v} for k, v in data.items()]
+        if isinstance(data, list):
+            for c in data:
+                if not isinstance(c, dict):
+                    continue
+                name, value = c.get('name'), c.get('value')
+                domain = str(c.get('domain') or 'tcioe.edu.np')
+                if isinstance(name, str) and isinstance(value, str) and value \
+                        and _wanted(name) and 'tcioe.edu.np' in domain:
+                    out[name] = value
+            return out
+    for part in text.split(';'):
         name, sep, value = part.strip().partition('=')
-        # large auth.js sessions are split into name.0, name.1
-        if sep and (name in KEEP_COOKIES or name.startswith(SESSION + '.')):
+        if sep and _wanted(name):
             out[name] = value
     return out
 
