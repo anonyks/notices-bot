@@ -275,6 +275,7 @@ async def loop(targets, secret):
                 if 'seen' in state:  # state written before there were several targets
                     sent.setdefault(targets[0][0], state['seen'])
                 pending = False
+                delivered = 0
 
                 def remember():
                     nonlocal state
@@ -296,6 +297,7 @@ async def loop(targets, secret):
                             pending = True
                             break
                         done = (done + [nid])[-SEEN_MAX:]
+                        delivered += 1
                         sent[name] = done
                         print(f'[PORTAL] {name.split(":")[0]}: sent {nid}')
                         remember()
@@ -306,6 +308,8 @@ async def loop(targets, secret):
                 if (cookie_header(jar) != before or sent != state.get('sent')
                         or state.get('from') != fingerprint):
                     remember()
+                print(f'[PORTAL] checked: {len(items)} notifications, {delivered} sent'
+                      + (', retrying soon' if pending else ''))
             except SessionExpired:
                 print('[PORTAL] session expired')
                 if not warned:
