@@ -300,11 +300,11 @@ def _hidden_fields(page, needs):
     return None
 
 
-async def _step(client, cookies, method, url, referer=None, fields=None):
+async def _step(client, cookies, method, url, referer=None, fields=None, proxied=False):
     kwargs = {}
     if fields is not None:
         kwargs['files'] = [(k, (None, v)) for k, v in fields]  # multipart form
-    r = await proxy_pool.send(client, method, url, direct_first=True, headers={
+    r = await proxy_pool.send(client, method, url, direct_first=not proxied, headers={
         'Cookie': cookie_header(cookies), 'User-Agent': UA,
         'Origin': BASE, 'Referer': referer or BASE + '/login'}, **kwargs)
     _absorb(cookies, r, everything=True)
@@ -323,16 +323,16 @@ def _has_session(cookies):
     return any(k == SESSION or k.startswith(SESSION + '.') for k in cookies)
 
 
-async def login(client, user, password, totp_secret):
+async def login(client, user, password, totp_secret, proxied=False):
     """Sign in like the browser does without JavaScript: the password form,
     then the authenticator code form. Returns the cookies to keep."""
     cookies = {}
-    page = await _step(client, cookies, 'GET', BASE + '/login')
+    page = await _step(client, cookies, 'GET', BASE + '/login', proxied=proxied)
     fields = _hidden_fields(page.text, ['username', 'password']) if page.status_code == 200 else None
     if fields is None:
         raise LoginFailed('the login form was not found, the portal may have changed')
     r = await _step(client, cookies, 'POST', BASE + '/login',
-                    fields=fields + [('username', user), ('password', password)])
+                    fields=fields + [('username', user), ('password', password)], proxied=proxied)
     verify = _redirect(r)
     if _has_session(cookies) and verify and '/login/verify' not in verify:
         return {k: v for k, v in cookies.items() if _wanted(k)}  # no code asked for
@@ -344,17 +344,33 @@ async def login(client, user, password, totp_secret):
         left = 30 - (time.time() % 30)
         if left < 4:  # too close to the next code, wait for it
             await asyncio.sleep(left + 1)
-        page = await _step(client, cookies, 'GET', verify, referer=BASE + '/login')
+        page = await _step(client, cookies, 'GET', verify, referer=BASE + '/login', proxied=proxied)
         fields = _hidden_fields(page.text, ['code']) if page.status_code == 200 else None
         if fields is None:
             raise LoginFailed('the authenticator code page was not available')
         r = await _step(client, cookies, 'POST', verify, referer=verify,
-                        fields=fields + [('code', totp_code(totp_secret))])
+                        fields=fields + [('code', totp_code(totp_secret))], proxied=proxied)
         if _redirect(r) and _has_session(cookies):
             return {k: v for k, v in cookies.items() if _wanted(k)}
         if attempt == 1:
             await asyncio.sleep(31 - (time.time() % 30))  # try the next code
     raise LoginFailed('the portal did not accept the authenticator code')
+
+
+async def login_any(client, user, password, totp_secret):
+    """Direct first. If the portal rejects the password step from this server,
+    try once through a proxy: some portals refuse data-centre addresses."""
+    try:
+        return await login(client, user, password, totp_secret)
+    except LoginFailed as first:
+        if 'rejected the username or password' not in str(first) or not proxy_pool.count():
+            raise
+        try:
+            jar = await login(client, user, password, totp_secret, proxied=True)
+        except Exception:
+            raise first
+        print('[PORTAL] direct sign-in was rejected but it worked through a proxy')
+        return jar
 
 
 def _credentials():
@@ -387,11 +403,13 @@ async def loop(targets, secret):
     if creds:
         # only sizes and stray quotes, never the values
         quoted = [n for n, v in zip(('user', 'password', 'key'), creds) if v[:1] in '"\'' or v[-1:] in '"\'']
-        print('[PORTAL] sign-in values: ' + ', '.join(f'{n} {len(v)} chars' for n, v in zip(('user', 'password', 'key'), creds))
+        print('[PORTAL] sign-in values: ' + ', '.join(
+            f'{n} {len(v)} chars #{hashlib.sha256(v.encode()).hexdigest()[:6]}'
+            for n, v in zip(('user', 'password', 'key'), creds))
               + (f', quotes around: {", ".join(quoted)}' if quoted else ''))
     warned = False
     login_warned = False
-    cred_hash = hashlib.sha256('|'.join(creds or ()).encode()).hexdigest()[:12]
+    cred_hash = hashlib.sha256('|'.join(('v2',) + (creds or ())).encode()).hexdigest()[:12]
     # a failed sign-in is not repeated after a restart either, unless the credentials changed
     login_retry_at = float(state.get('login_retry_at') or 0) if state.get('login_creds') == cred_hash else 0.0
     # when this PORTAL_COOKIE was first used, and whether the age warning went out
@@ -409,7 +427,7 @@ async def loop(targets, secret):
             if not creds or time.time() < login_retry_at:
                 return False
             try:
-                new = await login(client, *creds)
+                new = await login_any(client, *creds)
             except Exception as e:
                 login_retry_at = time.time() + LOGIN_BACKOFF
                 state = {**state, 'login_retry_at': login_retry_at, 'login_creds': cred_hash}
