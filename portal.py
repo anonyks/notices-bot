@@ -13,6 +13,14 @@ session runs out, so nobody has to paste a new cookie.
 
     python3 portal.py totp     # the current code, to compare with your app
     python3 portal.py login    # sign in once to test, sends nothing
+
+The portal only accepts password sign-ins from some addresses (a home network,
+not Render), so the sign-in can run on a Mac instead:
+
+    python3 portal.py mac-setup   # once: asks for the login, installs a schedule
+
+It signs in there about once a day and leaves the session in the private state
+Gist; the bot on Render picks it up at its next hourly check.
 """
 import asyncio
 import base64
@@ -23,6 +31,7 @@ import json
 import os
 import re
 import struct
+import subprocess
 import sys
 import time
 from urllib.parse import urljoin
@@ -31,7 +40,12 @@ import httpx
 
 import proxy_pool
 import store
-from tg_bot import with_top_gap
+
+try:
+    from tg_bot import with_top_gap
+except ImportError:  # the Mac refresh job only carries portal.py, proxy_pool.py and store.py
+    def with_top_gap(text):
+        return text
 
 BASE = 'https://portal.tcioe.edu.np'
 SESSION = '__Secure-authjs.session-token'
@@ -378,6 +392,157 @@ def _credentials():
     return tuple(got) if all(got) else None
 
 
+# ---- sign-in on another machine, handed over through the state Gist ----
+
+HANDOFF_FILE = 'portal_session.json'
+REFRESH_DIR = os.path.expanduser('~/.portal-refresh')
+REFRESH_ENV = os.path.join(REFRESH_DIR, 'login.env')
+REFRESH_STATE = os.path.join(REFRESH_DIR, 'state.json')
+REFRESH_EVERY = 20 * 3600  # sign in on the Mac this often
+PLIST_LABEL = 'com.notices-bot.portal-refresh'
+
+
+def _handoff_key(totp_secret):
+    # both sides know the authenticator key, so it also seals the handed-over session
+    return 'portal-handoff|' + re.sub(r'[\s-]', '', totp_secret or '').upper()
+
+
+def read_handoff(totp_secret):
+    """The session another machine signed in and left in the state Gist, or None."""
+    token, gist_id = store._gist_config()
+    if not token or not gist_id:
+        return None
+    try:
+        r = httpx.get(f'https://api.github.com/gists/{gist_id}', timeout=20, headers={
+            'Authorization': f'Bearer {token}', 'Accept': 'application/vnd.github+json'})
+        entry = (r.json().get('files') or {}).get(HANDOFF_FILE) if r.status_code == 200 else None
+        if not entry:
+            return None
+        data = json.loads(entry['content'])
+        jar = parse_cookies(unseal(data['cookie'], _handoff_key(totp_secret)))
+        return {'at': float(data['at']), 'jar': jar} if _has_session(jar) else None
+    except Exception:
+        return None
+
+
+def _load_login_env():
+    try:
+        with open(REFRESH_ENV, encoding='utf-8') as f:
+            lines = f.read().splitlines()
+    except OSError:
+        return
+    for line in lines:
+        key, sep, value = line.partition('=')
+        if sep and key.strip() and not os.getenv(key.strip()):
+            os.environ[key.strip()] = value
+
+
+def _refresh_state():
+    try:
+        with open(REFRESH_STATE, encoding='utf-8') as f:
+            return json.load(f)
+    except (OSError, ValueError):
+        return {}
+
+
+def _save_refresh_state(**changes):
+    os.makedirs(REFRESH_DIR, exist_ok=True)
+    with open(REFRESH_STATE, 'w', encoding='utf-8') as f:
+        json.dump({**_refresh_state(), **changes}, f)
+
+
+def _find_gist():
+    found = (os.getenv('STATE_GIST_ID') or '').strip()
+    if found:
+        return found
+    out = subprocess.run(['gh', 'api', 'gists', '--paginate', '--jq',
+                          '.[] | select(.files["bot_state.json"]) | .id'],
+                         capture_output=True, text=True, timeout=90)
+    ids = out.stdout.split()
+    return ids[0] if ids else ''
+
+
+async def refresh(if_due=False):
+    """Sign in from this machine and leave the session for the bot."""
+    _load_login_env()
+    creds = _credentials()
+    if not creds:
+        print('refresh: set PORTAL_USER, PORTAL_PASSWORD and PORTAL_TOTP_SECRET (python3 portal.py mac-setup)')
+        return False
+    state, now = _refresh_state(), time.time()
+    if if_due and (now - state.get('ok', 0) < REFRESH_EVERY or now - state.get('fail', 0) < LOGIN_BACKOFF):
+        print('refresh: not due yet')
+        return True
+    try:
+        async with httpx.AsyncClient(timeout=30, follow_redirects=False) as client:
+            jar = await login(client, *creds)
+            await fetch_notifications(client, jar)  # proves the session works, and renews it
+    except Exception as e:
+        _save_refresh_state(fail=now)
+        print('refresh: sign-in failed:', str(e) if isinstance(e, LoginFailed) else type(e).__name__)
+        return False
+    blob = json.dumps({'at': now, 'cookie': seal(cookie_header(jar), _handoff_key(creds[2]))})
+    try:
+        gist = _find_gist()
+        out = subprocess.run(['gh', 'api', '-X', 'PATCH', f'gists/{gist}', '-f',
+                              f'files[{HANDOFF_FILE}][content]={blob}'],
+                             capture_output=True, text=True, timeout=90)
+        ok = bool(gist) and out.returncode == 0
+        err = out.stderr.strip()[:160]
+    except (OSError, subprocess.SubprocessError) as e:
+        ok, err = False, type(e).__name__
+    if not ok:
+        _save_refresh_state(fail=now)
+        print('refresh: could not write the Gist (is gh signed in?)', err)
+        return False
+    _save_refresh_state(ok=now)
+    print('refresh: signed in and left the session for the bot')
+    return True
+
+
+def _plist(python, script):
+    return {
+        'Label': PLIST_LABEL,
+        'ProgramArguments': [python, script, 'refresh', '--if-due'],
+        'RunAtLoad': True,
+        'StartInterval': 3600,  # checks hourly, signs in only when it is due
+        'WorkingDirectory': REFRESH_DIR,
+        'StandardOutPath': os.path.expanduser('~/Library/Logs/portal-refresh.log'),
+        'StandardErrorPath': os.path.expanduser('~/Library/Logs/portal-refresh.log'),
+        'EnvironmentVariables': {'PATH': '/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin',
+                                 'HOME': os.path.expanduser('~')},
+    }
+
+
+def mac_setup():
+    import getpass
+    import plistlib
+    import shutil
+    user = input('portal username: ').strip()
+    password = getpass.getpass('portal password (hidden): ').strip()
+    key = getpass.getpass('authenticator key (hidden): ').strip()
+    if not (user and password and key):
+        print('all three are needed')
+        return
+    os.makedirs(REFRESH_DIR, exist_ok=True)
+    here = os.path.dirname(os.path.abspath(__file__))
+    for name in ('portal.py', 'proxy_pool.py', 'store.py'):  # a copy outside ~/Documents, which launchd may not read
+        shutil.copy(os.path.join(here, name), os.path.join(REFRESH_DIR, name))
+    fd = os.open(REFRESH_ENV, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, 'w') as f:
+        f.write(f'PORTAL_USER={user}\nPORTAL_PASSWORD={password}\nPORTAL_TOTP_SECRET={key}\n')
+    agent = os.path.expanduser(f'~/Library/LaunchAgents/{PLIST_LABEL}.plist')
+    os.makedirs(os.path.dirname(agent), exist_ok=True)
+    with open(agent, 'wb') as f:
+        plistlib.dump(_plist(sys.executable, os.path.join(REFRESH_DIR, 'portal.py')), f)
+    domain = f'gui/{os.getuid()}'
+    subprocess.run(['launchctl', 'bootout', domain, agent], capture_output=True)
+    boot = subprocess.run(['launchctl', 'bootstrap', domain, agent], capture_output=True, text=True)
+    print('schedule installed' if boot.returncode == 0 else f'schedule not installed: {boot.stderr.strip()[:160]}')
+    os.environ.update(PORTAL_USER=user, PORTAL_PASSWORD=password, PORTAL_TOTP_SECRET=key)
+    asyncio.run(refresh())
+
+
 async def loop(targets, secret):
     """targets: [(name, send)], send(text) -> 'sent' | 'retry' | 'unsure'.
 
@@ -418,8 +583,28 @@ async def loop(targets, secret):
     age_warned = False if fresh else bool(state.get('age_warned'))
     # the first start with credentials signs in once right away, to prove it works
     self_login = bool(state.get('self_login'))
+    handoff_at = float(state.get('handoff_at') or 0)  # when the last handed-over session was signed in
+    handoff_exists = bool(handoff_at)
 
     async with httpx.AsyncClient(timeout=30, follow_redirects=False) as client:
+
+        async def adopt(force=False):
+            """Take the session your Mac signed in, when it is newer than ours."""
+            nonlocal since, age_warned, warned, login_warned, self_login, handoff_at, handoff_exists
+            if not creds:
+                return False
+            got = await asyncio.to_thread(read_handoff, creds[2])
+            handoff_exists = handoff_exists or bool(got)
+            if not got or got['at'] <= handoff_at:
+                return False
+            if got['at'] <= since and _has_session(jar) and not force:
+                return False  # ours is newer and may still work
+            jar.clear()
+            jar.update(got['jar'])
+            since, age_warned, login_warned, self_login = got['at'], False, False, True
+            handoff_at, warned = got['at'], False
+            print('[PORTAL] using the session signed in on another machine')
+            return True
 
         async def sign_in():
             """True once a new session has replaced the old one."""
@@ -437,9 +622,9 @@ async def loop(targets, secret):
                 print(f'[PORTAL] sign-in failed: {why}')
                 if not login_warned:
                     login_warned = warned = await targets[0][1](
-                        f'Portal automatic sign-in failed: {why}. Check PORTAL_USER, '
-                        'PORTAL_PASSWORD and PORTAL_TOTP_SECRET on Render, or paste a '
-                        'fresh PORTAL_COOKIE.') != 'retry'
+                        f'Portal automatic sign-in failed: {why}. If the portal only accepts '
+                        'logins from your home network, run python3 portal.py mac-setup on '
+                        'your Mac. Otherwise paste a fresh PORTAL_COOKIE on Render.') != 'retry'
                 return False
             login_retry_at = time.time() + LOGIN_SPACING
             jar.clear()
@@ -469,15 +654,19 @@ async def loop(targets, secret):
                         'self_login': self_login,
                         'login_retry_at': login_retry_at,
                         'login_creds': cred_hash,
+                        'handoff_at': handoff_at,
                     }
                     store.save_portal_state(state)
 
-                if creds and (not self_login or time.time() - since >= RELOGIN_AFTER) and await sign_in():
+                if await adopt():
+                    remember()
+                first = not self_login and not handoff_exists  # prove the login works, unless a Mac does it
+                if creds and (first or time.time() - since >= RELOGIN_AFTER) and await sign_in():
                     remember()
                 try:
                     items = await fetch_notifications(client, jar)
                 except SessionExpired:
-                    if not await sign_in():
+                    if not (await adopt(force=True) or await sign_in()):
                         raise
                     remember()
                     items = await fetch_notifications(client, jar)
@@ -647,6 +836,10 @@ if __name__ == '__main__':
         sys.stdout.write(cookie_from_har(sys.argv[2]))
     elif sys.argv[1:2] == ['outline'] and len(sys.argv) == 3:
         print(outline_from_har(sys.argv[2]))
+    elif sys.argv[1:2] == ['refresh']:
+        sys.exit(0 if asyncio.run(refresh('--if-due' in sys.argv)) else 1)
+    elif sys.argv[1:2] == ['mac-setup']:
+        mac_setup()
     elif sys.argv[1:2] == ['totp']:
         print(totp_code(os.getenv('PORTAL_TOTP_SECRET')))
     elif sys.argv[1:2] == ['login']:
