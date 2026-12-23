@@ -389,12 +389,14 @@ async def loop(targets, secret):
     fresh = state.get('from') != fingerprint or not state.get('since')
     since = time.time() if fresh else float(state['since'])
     age_warned = False if fresh else bool(state.get('age_warned'))
+    # the first start with credentials signs in once right away, to prove it works
+    self_login = bool(state.get('self_login'))
 
     async with httpx.AsyncClient(timeout=30, follow_redirects=False) as client:
 
         async def sign_in():
             """True once a new session has replaced the old one."""
-            nonlocal since, age_warned, warned, login_warned, login_retry_at
+            nonlocal since, age_warned, warned, login_warned, login_retry_at, self_login
             if not creds or time.time() < login_retry_at:
                 return False
             try:
@@ -412,7 +414,7 @@ async def loop(targets, secret):
             login_retry_at = time.time() + LOGIN_SPACING
             jar.clear()
             jar.update(new)
-            since, age_warned, login_warned = time.time(), False, False
+            since, age_warned, login_warned, self_login = time.time(), False, False, True
             print('[PORTAL] signed in again')
             return True
 
@@ -434,10 +436,11 @@ async def loop(targets, secret):
                         'sent': {k: list(v) for k, v in sent.items()},
                         'since': since,
                         'age_warned': age_warned,
+                        'self_login': self_login,
                     }
                     store.save_portal_state(state)
 
-                if creds and time.time() - since >= RELOGIN_AFTER and await sign_in():
+                if creds and (not self_login or time.time() - since >= RELOGIN_AFTER) and await sign_in():
                     remember()
                 try:
                     items = await fetch_notifications(client, jar)
