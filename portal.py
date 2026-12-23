@@ -518,9 +518,13 @@ def mac_setup():
     import getpass
     import plistlib
     import shutil
-    user = input('portal username: ').strip()
-    password = getpass.getpass('portal password (hidden): ').strip()
-    key = getpass.getpass('authenticator key (hidden): ').strip()
+    have = _credentials()  # already in this shell: no questions
+    if have:
+        user, password, key = have
+    else:
+        user = input('portal username: ').strip()
+        password = getpass.getpass('portal password (hidden): ').strip()
+        key = getpass.getpass('authenticator key (hidden): ').strip()
     if not (user and password and key):
         print('all three are needed')
         return
