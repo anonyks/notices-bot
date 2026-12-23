@@ -384,6 +384,11 @@ async def loop(targets, secret):
         print('[PORTAL] PORTAL_COOKIE has no session token')
     print(f'[PORTAL] checking every {CHECK_EVERY // 60} min'
           + (', signing in by itself' if creds else ''))
+    if creds:
+        # only sizes and stray quotes, never the values
+        quoted = [n for n, v in zip(('user', 'password', 'key'), creds) if v[:1] in '"\'' or v[-1:] in '"\'']
+        print('[PORTAL] sign-in values: ' + ', '.join(f'{n} {len(v)} chars' for n, v in zip(('user', 'password', 'key'), creds))
+              + (f', quotes around: {", ".join(quoted)}' if quoted else ''))
     warned = False
     login_warned = False
     cred_hash = hashlib.sha256('|'.join(creds or ()).encode()).hexdigest()[:12]
