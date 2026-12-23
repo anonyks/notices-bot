@@ -362,6 +362,71 @@ def cookie_from_har(path):
     return cookie_header(jar)
 
 
+def _shape(v):
+    """Describe a value without revealing it."""
+    if isinstance(v, dict):
+        return {k: _shape(x) for k, x in v.items()}
+    if isinstance(v, list):
+        return [_shape(x) for x in v[:5]]
+    return f'<{type(v).__name__} {len(str(v))}>'
+
+
+def _scrub(text, limit=240):
+    text = re.sub(r'[A-Za-z0-9_\-\.%+/=]{16,}', '<long>', text)
+    return text[:limit].replace('\n', ' ')
+
+
+def outline_from_har(path):
+    """The steps of a sign-in with every value hidden: only methods, paths,
+    field names, statuses and cookie names, so it is safe to share."""
+    with open(path, encoding='utf-8') as f:
+        entries = json.load(f)['log']['entries']
+    out = []
+    for e in entries:
+        req, res = e['request'], e['response']
+        url = req['url']
+        if not url.startswith(BASE) or '/_next/static/' in url or '/_next/image' in url:
+            continue
+        path_only = url[len(BASE):].split('?')[0]
+        if re.search(r'\.(png|jpg|jpeg|svg|ico|css|woff2?|js|webp)$', path_only):
+            continue
+        qs = [q['name'] for q in req.get('queryString', [])]
+        line = [f"{req['method']} {path_only}" + (f" ?{','.join(qs)}" if qs else '') + f" -> {res['status']}"]
+        names = {h['name'].lower() for h in req['headers']}
+        for h in req['headers']:
+            if h['name'].lower() in ('next-action', 'next-router-state-tree'):
+                line.append(f"  header {h['name'].lower()} present")
+        post = req.get('postData') or {}
+        if post:
+            line.append(f"  body type: {post.get('mimeType', '')}")
+            if post.get('params'):
+                for prm in post['params']:
+                    n = prm['name']
+                    line.append(f"  field {n if n.startswith('$ACTION') else n}"
+                                f" = {'<' + str(len(prm.get('value') or '')) + ' chars>'}")
+            elif post.get('text'):
+                try:
+                    line.append(f"  json shape: {json.dumps(_shape(json.loads(post['text'])))}")
+                except ValueError:
+                    line.append(f"  text: {len(post['text'])} chars")
+        loc = next((h['value'] for h in res['headers'] if h['name'].lower() == 'location'), '')
+        if loc:
+            line.append(f"  redirect to: {loc.split('?')[0].replace(BASE, '')}")
+        sc = [h['value'].split('=')[0] for h in res['headers'] if h['name'].lower() == 'set-cookie']
+        if sc:
+            line.append(f"  sets cookies: {', '.join(sorted(set(sc)))}")
+        body = (res.get('content') or {}).get('text') or ''
+        if body and 'json' in (res['content'].get('mimeType') or ''):
+            try:
+                line.append(f"  reply shape: {json.dumps(_shape(json.loads(body)))[:300]}")
+            except ValueError:
+                pass
+        elif body and 'x-component' in (res['content'].get('mimeType') or ''):
+            line.append(f"  flight: {_scrub(body)}")
+        out.append('\n'.join(line))
+    return '\n'.join(out)
+
+
 async def _check():
     jar = parse_cookies(os.getenv('PORTAL_COOKIE') or '')
     async with httpx.AsyncClient(timeout=30, follow_redirects=False) as client:
@@ -378,6 +443,8 @@ async def _check():
 if __name__ == '__main__':
     if sys.argv[1:2] == ['cookie'] and len(sys.argv) == 3:
         sys.stdout.write(cookie_from_har(sys.argv[2]))
+    elif sys.argv[1:2] == ['outline'] and len(sys.argv) == 3:
+        print(outline_from_har(sys.argv[2]))
     elif sys.argv[1:2] == ['check']:
         asyncio.run(_check())
     else:
