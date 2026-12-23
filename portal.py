@@ -482,15 +482,20 @@ async def refresh(if_due=False):
         print('refresh: sign-in failed:', str(e) if isinstance(e, LoginFailed) else type(e).__name__)
         return False
     blob = json.dumps({'at': now, 'cookie': seal(cookie_header(jar), _handoff_key(creds[2]))})
+    ok, err = False, ''
     try:
         gist = _find_gist()
-        out = subprocess.run(['gh', 'api', '-X', 'PATCH', f'gists/{gist}', '-f',
-                              f'files[{HANDOFF_FILE}][content]={blob}'],
-                             capture_output=True, text=True, timeout=90)
-        ok = bool(gist) and out.returncode == 0
-        err = out.stderr.strip()[:160]
+        for attempt in range(4):  # the bot writes to the same Gist too; a clash answers 409
+            out = subprocess.run(['gh', 'api', '-X', 'PATCH', f'gists/{gist}', '-f',
+                                  f'files[{HANDOFF_FILE}][content]={blob}'],
+                                 capture_output=True, text=True, timeout=90)
+            ok = bool(gist) and out.returncode == 0
+            err = (out.stderr or out.stdout).strip()[:160]
+            if ok or '409' not in err:
+                break
+            await asyncio.sleep(3 * (attempt + 1))
     except (OSError, subprocess.SubprocessError) as e:
-        ok, err = False, type(e).__name__
+        err = type(e).__name__
     if not ok:
         _save_refresh_state(fail=now)
         print('refresh: could not write the Gist (is gh signed in?)', err)
