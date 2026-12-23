@@ -6,15 +6,26 @@ never touch the "mark read" actions.
 
     python3 portal.py cookie file.har | pbcopy    # value for PORTAL_COOKIE
     PORTAL_COOKIE=... python3 portal.py check     # list only, sends nothing
+
+With PORTAL_USER, PORTAL_PASSWORD and PORTAL_TOTP_SECRET set, the bot signs in
+again by itself (password, then the authenticator code) before the 3-day
+session runs out, so nobody has to paste a new cookie.
+
+    python3 portal.py totp     # the current code, to compare with your app
+    python3 portal.py login    # sign in once to test, sends nothing
 """
 import asyncio
 import base64
 import hashlib
+import hmac
+import html as htmllib
 import json
 import os
 import re
+import struct
 import sys
 import time
+from urllib.parse import urljoin
 
 import httpx
 
@@ -31,6 +42,10 @@ RETRY_EVERY = 600  # when a send is still waiting
 # the portal ends a session about 3 days after sign-in, whatever the renewals
 # (seen twice in the logs), so ask for a fresh cookie before that happens
 WARN_AFTER = 54 * 3600
+RELOGIN_AFTER = 48 * 3600  # with credentials set, sign in again this long after the last sign-in
+# after a failed sign-in wait this long: repeated wrong passwords can lock the account
+LOGIN_BACKOFF = 6 * 3600
+LOGIN_SPACING = 1800  # and never sign in more often than this
 UA = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/150.0.0.0 Safari/537.36'
 
 _action_id = None
@@ -38,6 +53,10 @@ _action_id = None
 
 class SessionExpired(Exception):
     pass
+
+
+class LoginFailed(Exception):
+    """The message is safe to log and send: it never holds a credential."""
 
 
 # ---- cookie handling ----
@@ -109,12 +128,12 @@ def unseal(blob, secret):
         return ''
 
 
-def _absorb(jar, response):
+def _absorb(jar, response, everything=False):
     """Keep the renewed session cookie the portal hands back."""
     for header in response.headers.get_list('set-cookie'):
         name, sep, value = header.split(';', 1)[0].partition('=')
         name = name.strip()
-        if not sep or not (name in KEEP_COOKIES or name.startswith(SESSION + '.')):
+        if not sep or not (everything or _wanted(name)):
             continue
         if value and value != '""':
             jar[name] = value
@@ -245,6 +264,102 @@ def format_notification(n):
 
 # ---- loop ----
 
+# ---- signing in by itself ----
+
+def totp_code(secret, at=None):
+    """The 6-digit authenticator code (RFC 6238). Takes the base32 key or the
+    otpauth:// link that the QR code holds."""
+    secret = (secret or '').strip()
+    link = re.search(r'secret=([A-Za-z2-7=]+)', secret)
+    if link:
+        secret = link.group(1)
+    secret = re.sub(r'[\s-]', '', secret).upper()
+    try:
+        key = base64.b32decode(secret + '=' * (-len(secret) % 8))
+    except ValueError:
+        raise LoginFailed('PORTAL_TOTP_SECRET is not a valid authenticator key')
+    mac = hmac.new(key, struct.pack('>Q', int((time.time() if at is None else at) // 30)), 'sha1').digest()
+    offset = mac[-1] & 15
+    return f'{(struct.unpack(">I", mac[offset:offset + 4])[0] & 0x7fffffff) % 10 ** 6:06d}'
+
+
+def _hidden_fields(page, needs):
+    """The hidden inputs of the form that has these fields. The portal's forms
+    work without JavaScript: the hidden $ACTION_ values pick the server action."""
+    for form in re.findall(r'<form\b.*?</form>', page, re.S):
+        if not all(re.search(r'name="%s"' % re.escape(n), form) for n in needs):
+            continue
+        fields = []
+        for tag in re.findall(r'<input\b[^>]*>', form):
+            name = re.search(r'name="([^"]*)"', tag)
+            if name and 'type="hidden"' in tag:
+                value = re.search(r'value="([^"]*)"', tag)
+                fields.append((htmllib.unescape(name.group(1)),
+                               htmllib.unescape(value.group(1)) if value else ''))
+        return fields
+    return None
+
+
+async def _step(client, cookies, method, url, referer=None, fields=None):
+    kwargs = {}
+    if fields is not None:
+        kwargs['files'] = [(k, (None, v)) for k, v in fields]  # multipart form
+    r = await proxy_pool.send(client, method, url, direct_first=True, headers={
+        'Cookie': cookie_header(cookies), 'User-Agent': UA,
+        'Origin': BASE, 'Referer': referer or BASE + '/login'}, **kwargs)
+    _absorb(cookies, r, everything=True)
+    return r
+
+
+def _redirect(r):
+    """Where a form post sent us on, or None. Never leaves the portal."""
+    if r.status_code not in (301, 302, 303, 307, 308):
+        return None
+    url = urljoin(BASE + '/', r.headers.get('location', ''))
+    return url if url.startswith(BASE + '/') else None
+
+
+def _has_session(cookies):
+    return any(k == SESSION or k.startswith(SESSION + '.') for k in cookies)
+
+
+async def login(client, user, password, totp_secret):
+    """Sign in like the browser does without JavaScript: the password form,
+    then the authenticator code form. Returns the cookies to keep."""
+    cookies = {}
+    page = await _step(client, cookies, 'GET', BASE + '/login')
+    fields = _hidden_fields(page.text, ['username', 'password']) if page.status_code == 200 else None
+    if fields is None:
+        raise LoginFailed('the login form was not found, the portal may have changed')
+    r = await _step(client, cookies, 'POST', BASE + '/login',
+                    fields=fields + [('username', user), ('password', password)])
+    verify = _redirect(r)
+    if _has_session(cookies) and verify and '/login/verify' not in verify:
+        return {k: v for k, v in cookies.items() if _wanted(k)}  # no code asked for
+    if not verify or '/login/verify' not in verify:
+        raise LoginFailed('the portal did not accept the username and password')
+    for attempt in (1, 2):
+        left = 30 - (time.time() % 30)
+        if left < 4:  # too close to the next code, wait for it
+            await asyncio.sleep(left + 1)
+        page = await _step(client, cookies, 'GET', verify, referer=BASE + '/login')
+        fields = _hidden_fields(page.text, ['code']) if page.status_code == 200 else None
+        if fields is None:
+            raise LoginFailed('the authenticator code page was not available')
+        r = await _step(client, cookies, 'POST', verify, referer=verify,
+                        fields=fields + [('code', totp_code(totp_secret))])
+        if _redirect(r) and _has_session(cookies):
+            return {k: v for k, v in cookies.items() if _wanted(k)}
+        if attempt == 1:
+            await asyncio.sleep(31 - (time.time() % 30))  # try the next code
+    raise LoginFailed('the portal did not accept the authenticator code')
+
+
+def _credentials():
+    got = [(os.getenv(k) or '').strip() for k in ('PORTAL_USER', 'PORTAL_PASSWORD', 'PORTAL_TOTP_SECRET')]
+    return tuple(got) if all(got) else None
+
+
 async def loop(targets, secret):
     """targets: [(name, send)], send(text) -> 'sent' | 'retry' | 'unsure'.
 
@@ -252,37 +367,63 @@ async def loop(targets, secret):
     Each target keeps its own sent list, so a newly added one gets the whole
     current list without the others receiving it twice."""
     configured = (os.getenv('PORTAL_COOKIE') or '').strip()
-    if not configured or not targets:
+    creds = _credentials()
+    if not (configured or creds) or not targets:
         print('[PORTAL] off (PORTAL_COOKIE not set)')
         while True:
             await asyncio.sleep(3600)
 
-    fingerprint = hashlib.sha256(configured.encode()).hexdigest()[:16]
+    fingerprint = hashlib.sha256((configured or 'login:' + creds[0]).encode()).hexdigest()[:16]
     state = store.load_portal_state()
     # a newly pasted PORTAL_COOKIE wins over the renewed one we stored
     stored = unseal(state.get('cookie') or '', secret) if state.get('from') == fingerprint else ''
     jar = parse_cookies(stored or configured)
-    if not any(k.startswith(SESSION) for k in jar):
+    if not _has_session(jar) and not creds:
         print('[PORTAL] PORTAL_COOKIE has no session token')
-    print(f'[PORTAL] checking every {CHECK_EVERY // 60} min')
+    print(f'[PORTAL] checking every {CHECK_EVERY // 60} min'
+          + (', signing in by itself' if creds else ''))
     warned = False
+    login_warned = False
+    login_retry_at = 0.0
     # when this PORTAL_COOKIE was first used, and whether the age warning went out
     fresh = state.get('from') != fingerprint or not state.get('since')
     since = time.time() if fresh else float(state['since'])
     age_warned = False if fresh else bool(state.get('age_warned'))
 
     async with httpx.AsyncClient(timeout=30, follow_redirects=False) as client:
+
+        async def sign_in():
+            """True once a new session has replaced the old one."""
+            nonlocal since, age_warned, warned, login_warned, login_retry_at
+            if not creds or time.time() < login_retry_at:
+                return False
+            try:
+                new = await login(client, *creds)
+            except Exception as e:
+                login_retry_at = time.time() + LOGIN_BACKOFF
+                why = str(e) if isinstance(e, LoginFailed) else type(e).__name__
+                print(f'[PORTAL] sign-in failed: {why}')
+                if not login_warned:
+                    login_warned = warned = await targets[0][1](
+                        f'Portal automatic sign-in failed: {why}. Check PORTAL_USER, '
+                        'PORTAL_PASSWORD and PORTAL_TOTP_SECRET on Render, or paste a '
+                        'fresh PORTAL_COOKIE.') != 'retry'
+                return False
+            login_retry_at = time.time() + LOGIN_SPACING
+            jar.clear()
+            jar.update(new)
+            since, age_warned, login_warned = time.time(), False, False
+            print('[PORTAL] signed in again')
+            return True
+
         while True:
             pending = False
             try:
                 before = cookie_header(jar)
-                items = await fetch_notifications(client, jar)
-                warned = False
                 # nothing saved for a target means everything listed, old ones too
                 sent = dict(state.get('sent') or {})
                 if 'seen' in state:  # state written before there were several targets
                     sent.setdefault(targets[0][0], state['seen'])
-                pending = False
                 delivered = 0
 
                 def remember():
@@ -295,6 +436,17 @@ async def loop(targets, secret):
                         'age_warned': age_warned,
                     }
                     store.save_portal_state(state)
+
+                if creds and time.time() - since >= RELOGIN_AFTER and await sign_in():
+                    remember()
+                try:
+                    items = await fetch_notifications(client, jar)
+                except SessionExpired:
+                    if not await sign_in():
+                        raise
+                    remember()
+                    items = await fetch_notifications(client, jar)
+                warned = False
 
                 for name, send in targets:
                     done = list(sent.get(name) or [])
@@ -320,7 +472,7 @@ async def loop(targets, secret):
                     remember()
                 print(f'[PORTAL] checked: {len(items)} notifications, {delivered} sent'
                       + (', retrying soon' if pending else ''))
-                if not age_warned and time.time() - since >= WARN_AFTER:
+                if not creds and not age_warned and time.time() - since >= WARN_AFTER:
                     hours = int((time.time() - since) // 3600)
                     if await targets[0][1](
                             f'Portal session is {hours} hours old. Sessions have stopped working '
@@ -427,6 +579,21 @@ def outline_from_har(path):
     return '\n'.join(out)
 
 
+async def _login_test():
+    creds = _credentials()
+    if not creds:
+        print('set PORTAL_USER, PORTAL_PASSWORD and PORTAL_TOTP_SECRET first')
+        return
+    async with httpx.AsyncClient(timeout=30, follow_redirects=False) as client:
+        try:
+            jar = await login(client, *creds)
+            items = await fetch_notifications(client, jar)
+        except (LoginFailed, SessionExpired) as e:
+            print('sign-in failed:', e or 'the new session was not accepted')
+            return
+    print(f'signed in by itself, {len(items)} notifications listed, nothing sent')
+
+
 async def _check():
     jar = parse_cookies(os.getenv('PORTAL_COOKIE') or '')
     async with httpx.AsyncClient(timeout=30, follow_redirects=False) as client:
@@ -445,6 +612,10 @@ if __name__ == '__main__':
         sys.stdout.write(cookie_from_har(sys.argv[2]))
     elif sys.argv[1:2] == ['outline'] and len(sys.argv) == 3:
         print(outline_from_har(sys.argv[2]))
+    elif sys.argv[1:2] == ['totp']:
+        print(totp_code(os.getenv('PORTAL_TOTP_SECRET')))
+    elif sys.argv[1:2] == ['login']:
+        asyncio.run(_login_test())
     elif sys.argv[1:2] == ['check']:
         asyncio.run(_check())
     else:

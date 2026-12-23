@@ -23,5 +23,11 @@ services:
         sync: false
       - key: PORTAL_CHAT_ID
         sync: false
+      - key: PORTAL_USER
+        sync: false
+      - key: PORTAL_PASSWORD
+        sync: false
+      - key: PORTAL_TOTP_SECRET
+        sync: false
       - key: DATA_DIR
         sync: false
