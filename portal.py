@@ -14,6 +14,7 @@ import json
 import os
 import re
 import sys
+import time
 
 import httpx
 
@@ -27,6 +28,9 @@ KEEP_COOKIES = (SESSION, 'portal_device', 'portal_device_synced')
 CHECK_EVERY = 3600  # hourly; each check also renews the 3-day session
 SEEN_MAX = 500
 RETRY_EVERY = 600  # when a send is still waiting
+# the portal ends a session about 3 days after sign-in, whatever the renewals
+# (seen twice in the logs), so ask for a fresh cookie before that happens
+WARN_AFTER = 54 * 3600
 UA = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/150.0.0.0 Safari/537.36'
 
 _action_id = None
@@ -262,6 +266,10 @@ async def loop(targets, secret):
         print('[PORTAL] PORTAL_COOKIE has no session token')
     print(f'[PORTAL] checking every {CHECK_EVERY // 60} min')
     warned = False
+    # when this PORTAL_COOKIE was first used, and whether the age warning went out
+    fresh = state.get('from') != fingerprint or not state.get('since')
+    since = time.time() if fresh else float(state['since'])
+    age_warned = False if fresh else bool(state.get('age_warned'))
 
     async with httpx.AsyncClient(timeout=30, follow_redirects=False) as client:
         while True:
@@ -283,6 +291,8 @@ async def loop(targets, secret):
                         'from': fingerprint,
                         'cookie': seal(cookie_header(jar), secret),
                         'sent': {k: list(v) for k, v in sent.items()},
+                        'since': since,
+                        'age_warned': age_warned,
                     }
                     store.save_portal_state(state)
 
@@ -306,10 +316,19 @@ async def loop(targets, secret):
                         await asyncio.sleep(2)  # stay under the rate limits
                     sent[name] = done
                 if (cookie_header(jar) != before or sent != state.get('sent')
-                        or state.get('from') != fingerprint):
+                        or state.get('from') != fingerprint or 'since' not in state):
                     remember()
                 print(f'[PORTAL] checked: {len(items)} notifications, {delivered} sent'
                       + (', retrying soon' if pending else ''))
+                if not age_warned and time.time() - since >= WARN_AFTER:
+                    hours = int((time.time() - since) // 3600)
+                    if await targets[0][1](
+                            f'Portal session is {hours} hours old. Sessions have stopped working '
+                            'after about 3 days, so sign in to the portal again and update '
+                            'PORTAL_COOKIE on Render soon.') != 'retry':
+                        age_warned = True
+                        remember()
+                        print('[PORTAL] sent the session age warning')
             except SessionExpired:
                 print('[PORTAL] session expired')
                 if not warned:
