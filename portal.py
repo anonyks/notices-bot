@@ -337,7 +337,9 @@ async def login(client, user, password, totp_secret):
     if _has_session(cookies) and verify and '/login/verify' not in verify:
         return {k: v for k, v in cookies.items() if _wanted(k)}  # no code asked for
     if not verify or '/login/verify' not in verify:
-        raise LoginFailed('the portal did not accept the username and password')
+        why = re.search(r'[?&]error=(\w+)', r.headers.get('location', ''))
+        raise LoginFailed('the portal rejected the username or password'
+                          + (f' ({why.group(1)})' if why else f' (status {r.status_code})'))
     for attempt in (1, 2):
         left = 30 - (time.time() % 30)
         if left < 4:  # too close to the next code, wait for it
@@ -384,7 +386,9 @@ async def loop(targets, secret):
           + (', signing in by itself' if creds else ''))
     warned = False
     login_warned = False
-    login_retry_at = 0.0
+    cred_hash = hashlib.sha256('|'.join(creds or ()).encode()).hexdigest()[:12]
+    # a failed sign-in is not repeated after a restart either, unless the credentials changed
+    login_retry_at = float(state.get('login_retry_at') or 0) if state.get('login_creds') == cred_hash else 0.0
     # when this PORTAL_COOKIE was first used, and whether the age warning went out
     fresh = state.get('from') != fingerprint or not state.get('since')
     since = time.time() if fresh else float(state['since'])
@@ -396,13 +400,16 @@ async def loop(targets, secret):
 
         async def sign_in():
             """True once a new session has replaced the old one."""
-            nonlocal since, age_warned, warned, login_warned, login_retry_at, self_login
+            nonlocal since, age_warned, warned, login_warned, login_retry_at, self_login, state
             if not creds or time.time() < login_retry_at:
                 return False
             try:
                 new = await login(client, *creds)
             except Exception as e:
                 login_retry_at = time.time() + LOGIN_BACKOFF
+                state = {**state, 'login_retry_at': login_retry_at, 'login_creds': cred_hash}
+                store.save_portal_state(state)
+                await asyncio.to_thread(store.flush_gist_backup)
                 why = str(e) if isinstance(e, LoginFailed) else type(e).__name__
                 print(f'[PORTAL] sign-in failed: {why}')
                 if not login_warned:
@@ -437,6 +444,8 @@ async def loop(targets, secret):
                         'since': since,
                         'age_warned': age_warned,
                         'self_login': self_login,
+                        'login_retry_at': login_retry_at,
+                        'login_creds': cred_hash,
                     }
                     store.save_portal_state(state)
 
