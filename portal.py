@@ -34,7 +34,7 @@ import struct
 import subprocess
 import sys
 import time
-from urllib.parse import urljoin
+from urllib.parse import urljoin, urlparse
 
 import httpx
 
@@ -256,6 +256,14 @@ async def fetch_notifications(client, jar):
         return result['notifications']
 
 
+def is_account_alert(n):
+    """Account security alerts (a sign-in from a new device and the like) are
+    for you only: they must never reach a Discord channel."""
+    path = urlparse(str(n.get('link') or '')).path.rstrip('/')
+    title = str(n.get('title') or '').lower()
+    return path == '/activity' or title.startswith('sign-in') or 'new device' in title
+
+
 def format_notification(n):
     body = (n.get('body') or '').replace('\r\n', '\n')
     # posts are written in markdown; drop the markers Telegram would show raw
@@ -337,10 +345,10 @@ def _has_session(cookies):
     return any(k == SESSION or k.startswith(SESSION + '.') for k in cookies)
 
 
-async def login(client, user, password, totp_secret, proxied=False):
+async def login(client, user, password, totp_secret, proxied=False, device=None):
     """Sign in like the browser does without JavaScript: the password form,
     then the authenticator code form. Returns the cookies to keep."""
-    cookies = {}
+    cookies = dict(device or {})  # the device cookie of the last sign-in, if any
     page = await _step(client, cookies, 'GET', BASE + '/login', proxied=proxied)
     fields = _hidden_fields(page.text, ['username', 'password']) if page.status_code == 200 else None
     if fields is None:
@@ -475,7 +483,7 @@ async def refresh(if_due=False):
         return True
     try:
         async with httpx.AsyncClient(timeout=30, follow_redirects=False) as client:
-            jar = await login(client, *creds)
+            jar = await login(client, *creds, device=state.get('device'))
             await fetch_notifications(client, jar)  # proves the session works, and renews it
     except Exception as e:
         _save_refresh_state(fail=now)
@@ -500,7 +508,7 @@ async def refresh(if_due=False):
         _save_refresh_state(fail=now)
         print('refresh: could not write the Gist (is gh signed in?)', err)
         return False
-    _save_refresh_state(ok=now)
+    _save_refresh_state(ok=now, device={k: v for k, v in jar.items() if k.startswith('portal_device')})
     print('refresh: signed in and left the session for the bot')
     return True
 
@@ -680,6 +688,7 @@ async def loop(targets, secret):
                     remember()
                     items = await fetch_notifications(client, jar)
                 warned = False
+                items = [n for n in items if not is_account_alert(n)]
 
                 for name, send in targets:
                     done = list(sent.get(name) or [])
