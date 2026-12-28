@@ -513,12 +513,33 @@ def _gist_write(files):
     return ok, err
 
 
+def _gist_read(name):
+    """One file from the state Gist, read with gh (the Mac has no token variable)."""
+    try:
+        out = subprocess.run(['gh', 'api', f'gists/{_find_gist()}', '--jq', f'.files["{name}"].content'],
+                             capture_output=True, text=True, timeout=90)
+        return out.stdout if out.returncode == 0 else ''
+    except (OSError, subprocess.SubprocessError):
+        return ''
+
+
+def _mac_session(totp_secret):
+    try:
+        jar = parse_cookies(unseal(json.loads(_gist_read(HANDOFF_FILE))['cookie'], _handoff_key(totp_secret)))
+        return jar if _has_session(jar) else None
+    except Exception:
+        return None
+
+
 async def relay(creds):
-    """Fetch the notifications from here (the portal answers this address, but turns
-    servers away) and leave them for the bot. False when a new sign-in is needed."""
-    got = await asyncio.to_thread(read_handoff, creds[2])
-    if not got:
-        return False
+    """Fetch the notifications from here and leave them for the bot, which needs them
+    when the portal will not answer its server. False only when the portal says the
+    session has ended, so a new sign-in is needed."""
+    jar = await asyncio.to_thread(_mac_session, creds[2])
+    if not jar:
+        print('refresh: could not read the session from the Gist')
+        return True  # not a reason to sign in again
+    got = {'jar': jar}
     try:
         async with httpx.AsyncClient(timeout=30, follow_redirects=False) as client:
             items = await fetch_notifications(client, got['jar'])
