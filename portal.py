@@ -731,6 +731,7 @@ async def loop(targets, secret):
                         'update PORTAL_COOKIE on Render.') != 'retry'
             except Exception as e:
                 print(f'[PORTAL] error: {type(e).__name__}: {str(e)[:200]}')
+                pending = True  # the portal or the network hiccuped: try again soon, not in an hour
             await asyncio.sleep(RETRY_EVERY if pending else CHECK_EVERY)
 
 
