@@ -434,6 +434,27 @@ def read_handoff(totp_secret):
         return None
 
 
+RELAY_FILE = 'portal_notifications.json'
+RELAY_MAX_AGE = 3 * 3600  # the bot only trusts a list this fresh
+
+
+def read_relay(max_age=RELAY_MAX_AGE):
+    """The notifications your Mac fetched and left in the state Gist, if recent."""
+    token, gist_id = store._gist_config()
+    if not token or not gist_id:
+        return None
+    try:
+        r = httpx.get(f'https://api.github.com/gists/{gist_id}', timeout=20, headers={
+            'Authorization': f'Bearer {token}', 'Accept': 'application/vnd.github+json'})
+        entry = (r.json().get('files') or {}).get(RELAY_FILE) if r.status_code == 200 else None
+        data = json.loads(entry['content']) if entry else None
+        if not data or time.time() - float(data['at']) > max_age or not isinstance(data['items'], list):
+            return None
+        return data
+    except Exception:
+        return None
+
+
 def _load_login_env():
     try:
         with open(REFRESH_ENV, encoding='utf-8') as f:
@@ -471,6 +492,46 @@ def _find_gist():
     return ids[0] if ids else ''
 
 
+def _gist_write(files):
+    """Write {filename: content} into the state Gist with gh. (ok, error text)."""
+    ok, err = False, ''
+    try:
+        gist = _find_gist()
+        args = []
+        for name, content in files.items():
+            args += ['-f', f'files[{name}][content]={content}']
+        for attempt in range(4):  # the bot writes to the same Gist too; a clash answers 409
+            out = subprocess.run(['gh', 'api', '-X', 'PATCH', f'gists/{gist}', *args],
+                                 capture_output=True, text=True, timeout=90)
+            ok = bool(gist) and out.returncode == 0
+            err = (out.stderr or out.stdout).strip()[:160]
+            if ok or '409' not in err:
+                break
+            time.sleep(3 * (attempt + 1))
+    except (OSError, subprocess.SubprocessError) as e:
+        err = type(e).__name__
+    return ok, err
+
+
+async def relay(creds):
+    """Fetch the notifications from here (the portal answers this address, but turns
+    servers away) and leave them for the bot. False when a new sign-in is needed."""
+    got = await asyncio.to_thread(read_handoff, creds[2])
+    if not got:
+        return False
+    try:
+        async with httpx.AsyncClient(timeout=30, follow_redirects=False) as client:
+            items = await fetch_notifications(client, got['jar'])
+    except SessionExpired:
+        return False
+    except Exception as e:
+        print('refresh: could not fetch the notifications:', type(e).__name__)
+        return True  # the portal itself is having trouble: nothing to sign in again for
+    ok, err = _gist_write({RELAY_FILE: json.dumps({'at': time.time(), 'items': items})})
+    print(f'refresh: left {len(items)} notifications for the bot' if ok else f'refresh: could not write the Gist {err}')
+    return True
+
+
 async def refresh(if_due=False):
     """Sign in from this machine and leave the session for the bot."""
     _load_login_env()
@@ -481,30 +542,21 @@ async def refresh(if_due=False):
     state, now = _refresh_state(), time.time()
     if if_due and (now - state.get('ok', 0) < REFRESH_EVERY or now - state.get('fail', 0) < LOGIN_BACKOFF):
         print('refresh: not due yet')
-        return True
+        if await relay(creds):
+            return True
+        if now - state.get('fail', 0) < LOGIN_BACKOFF:
+            return False  # a recent sign-in failed: wait out the backoff
+        print('refresh: the session ended early, signing in again')
     try:
         async with httpx.AsyncClient(timeout=30, follow_redirects=False) as client:
             jar = await login(client, *creds, device=state.get('device'))
-            await fetch_notifications(client, jar)  # proves the session works, and renews it
+            items = await fetch_notifications(client, jar)  # proves the session works, and renews it
     except Exception as e:
         _save_refresh_state(fail=now)
         print('refresh: sign-in failed:', str(e) if isinstance(e, LoginFailed) else type(e).__name__)
         return False
     blob = json.dumps({'at': now, 'cookie': seal(cookie_header(jar), _handoff_key(creds[2]))})
-    ok, err = False, ''
-    try:
-        gist = _find_gist()
-        for attempt in range(4):  # the bot writes to the same Gist too; a clash answers 409
-            out = subprocess.run(['gh', 'api', '-X', 'PATCH', f'gists/{gist}', '-f',
-                                  f'files[{HANDOFF_FILE}][content]={blob}'],
-                                 capture_output=True, text=True, timeout=90)
-            ok = bool(gist) and out.returncode == 0
-            err = (out.stderr or out.stdout).strip()[:160]
-            if ok or '409' not in err:
-                break
-            await asyncio.sleep(3 * (attempt + 1))
-    except (OSError, subprocess.SubprocessError) as e:
-        err = type(e).__name__
+    ok, err = _gist_write({HANDOFF_FILE: blob, RELAY_FILE: json.dumps({'at': now, 'items': items})})
     if not ok:
         _save_refresh_state(fail=now)
         print('refresh: could not write the Gist (is gh signed in?)', err)
@@ -624,6 +676,19 @@ async def loop(targets, secret):
             print('[PORTAL] using the session signed in on another machine')
             return True
 
+        async def fetch():
+            """The live list; or the one the Mac fetched, if the portal will not talk to this server."""
+            try:
+                return await fetch_notifications(client, jar)
+            except (httpx.HTTPStatusError, httpx.TransportError) as e:
+                got = await asyncio.to_thread(read_relay)
+                if not got:
+                    raise
+                mins = int((time.time() - float(got['at'])) // 60)
+                print(f'[PORTAL] portal not reachable from here ({type(e).__name__}), '
+                      f'using the list your Mac fetched {mins} min ago')
+                return got['items']
+
         async def sign_in():
             """True once a new session has replaced the old one."""
             nonlocal since, age_warned, warned, login_warned, login_retry_at, self_login, state
@@ -682,12 +747,12 @@ async def loop(targets, secret):
                 if creds and (first or time.time() - since >= RELOGIN_AFTER) and await sign_in():
                     remember()
                 try:
-                    items = await fetch_notifications(client, jar)
+                    items = await fetch()
                 except SessionExpired:
                     if not (await adopt(force=True) or await sign_in()):
                         raise
                     remember()
-                    items = await fetch_notifications(client, jar)
+                    items = await fetch()
                 warned = False
                 items = [n for n in items if not is_account_alert(n)]
 
