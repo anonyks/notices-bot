@@ -4,6 +4,8 @@ Proxies come from the DISCORD_PROXIES (or PROXIES) environment variable,
 separated by commas, spaces or new lines. Either layout works, quotes or not:
     http://user:pass@host:port
     http://host:port:user:pass      (what Webshare's list export gives)
+They can also sit in a file called proxies.txt in the private state Gist (the
+repo is public, so never in the code). The bot reads both.
 They hold passwords, so a proxy is only ever printed as "proxy 3/26".
 
 send() tries another IP when:
@@ -48,9 +50,28 @@ def normalize(item):
     return None
 
 
+GIST_FILE = 'proxies.txt'
+
+
+def _from_gist():
+    """The proxies kept in the private state Gist, as raw text."""
+    token = (os.getenv('GITHUB_TOKEN') or '').strip()
+    gist = (os.getenv('STATE_GIST_ID') or '').strip()
+    if not token or not gist:
+        return ''
+    try:
+        r = httpx.get(f'https://api.github.com/gists/{gist}', timeout=20, headers={
+            'Authorization': f'Bearer {token}', 'Accept': 'application/vnd.github+json'})
+        entry = (r.json().get('files') or {}).get(GIST_FILE) if r.status_code == 200 else None
+        return (entry or {}).get('content') or ''
+    except Exception as e:
+        print(f'[PROXY] could not read {GIST_FILE} from the gist ({type(e).__name__})')
+        return ''
+
+
 def load():
     global _proxies
-    raw = os.getenv('DISCORD_PROXIES') or os.getenv('PROXIES') or ''
+    raw = '\n'.join([os.getenv('DISCORD_PROXIES') or os.getenv('PROXIES') or '', _from_gist()])
     _proxies = list(dict.fromkeys(
         p for p in (normalize(x) for x in re.split(r'[\s,]+', raw)) if p))
     print(f'[PROXY] {len(_proxies)} available' if _proxies else '[PROXY] none set, sending direct')
