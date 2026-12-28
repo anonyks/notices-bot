@@ -83,14 +83,14 @@ def count():
     return len(_proxies)
 
 
-def _pick():
-    """Up to TRY_MAX proxies in rotation order, rested ones first."""
+def _pick(tries=TRY_MAX):
+    """Up to `tries` proxies in rotation order, rested ones first."""
     global _next
     now = time.monotonic()
     ready = [p for p in _proxies if _resting.get(p, 0) <= now]
     pool = ready or list(_proxies)  # all resting: try them anyway
     picked = []
-    for _ in range(min(TRY_MAX, len(pool))):
+    for _ in range(min(tries, len(pool))):
         picked.append(pool[_next % len(pool)])
         _next += 1
     return list(dict.fromkeys(picked))
@@ -104,12 +104,12 @@ def _may_resend(method, exc):
     return method.upper() in ('GET', 'HEAD') and isinstance(exc, httpx.TransportError)
 
 
-async def send(direct, method, url, *, direct_first=False, also_retry=(), **kwargs):
+async def send(direct, method, url, *, direct_first=False, also_retry=(), tries=TRY_MAX, **kwargs):
     """direct: the normal httpx client. direct_first=True for sites that work
     without a proxy (try those directly, proxies only if blocked).
     also_retry: more statuses that should try another route, for requests that
     only read (a server error may be this address being turned away)."""
-    retry_on = RETRY_STATUS | set(also_retry)
+    retry_on = RETRY_STATUS | set(also_retry)  # tries: how many proxies to go through
     follow = kwargs.pop('follow_redirects', direct.follow_redirects)
     last_resp = None
     last_exc = None
@@ -130,7 +130,7 @@ async def send(direct, method, url, *, direct_first=False, also_retry=(), **kwar
             last_resp = r
             print(f'[PROXY] direct got HTTP {r.status_code}, trying proxies')
 
-    picked = _pick()
+    picked = _pick(tries)
     for proxy in picked:
         label = f'proxy {_proxies.index(proxy) + 1}/{len(_proxies)}'
         try:

@@ -52,8 +52,11 @@ SESSION = '__Secure-authjs.session-token'
 KEEP_COOKIES = (SESSION, 'portal_device', 'portal_device_synced')
 CHECK_EVERY = 3600  # hourly; each check also renews the 3-day session
 SEEN_MAX = 500
-RETRY_EVERY = 600  # when a send is still waiting, or the portal is down
-DOWN_AFTER = 3  # failed checks in a row before you are told the portal is down
+RETRY_EVERY = 600  # when a send is still waiting
+OUTAGE_RETRY = 60  # when the portal does not answer: look again every minute...
+OUTAGE_RETRIES = 30  # ...up to this many times, then back to the routine hourly check
+DOWN_AFTER = 10  # failed checks in a row (10 min) before you are told the portal is down
+PORTAL_PROXIES = 12  # proxies to go through when the direct route is failing
 # the portal ends a session about 3 days after sign-in, whatever the renewals
 # (seen twice in the logs), so ask for a fresh cookie before that happens
 WARN_AFTER = 54 * 3600
@@ -205,7 +208,7 @@ def parse_flight(raw):
 
 
 async def _get(client, jar, path):
-    r = await proxy_pool.send(client, 'GET', BASE + path, direct_first=True, also_retry=proxy_pool.SERVER_DOWN,
+    r = await proxy_pool.send(client, 'GET', BASE + path, direct_first=True, also_retry=proxy_pool.SERVER_DOWN, tries=PORTAL_PROXIES,
                               headers={'Cookie': cookie_header(jar), 'User-Agent': UA})
     if r.status_code in (301, 302, 303, 307, 308, 401):
         raise SessionExpired()
@@ -219,7 +222,7 @@ async def _find_action_id(client, jar):
     page = (await _get(client, jar, '/dashboard')).text
     pattern = re.compile(r'createServerReference\)\("([0-9a-f]{30,})"[^)]{0,200}?"fetchNotifications"\)')
     for src in dict.fromkeys(re.findall(r'/_next/static/chunks/[^"\'\\ ]+?\.js', page)):
-        r = await proxy_pool.send(client, 'GET', BASE + src, direct_first=True, also_retry=proxy_pool.SERVER_DOWN, headers={'User-Agent': UA})
+        r = await proxy_pool.send(client, 'GET', BASE + src, direct_first=True, also_retry=proxy_pool.SERVER_DOWN, tries=PORTAL_PROXIES, headers={'User-Agent': UA})
         found = pattern.search(r.text) if r.status_code == 200 else None
         if found:
             return found.group(1)
@@ -235,7 +238,7 @@ async def fetch_notifications(client, jar):
     for attempt in (1, 2):
         if not _action_id:
             _action_id = await _find_action_id(client, jar)
-        r = await proxy_pool.send(client, 'POST', BASE + '/dashboard', direct_first=True, also_retry=proxy_pool.SERVER_DOWN,
+        r = await proxy_pool.send(client, 'POST', BASE + '/dashboard', direct_first=True, also_retry=proxy_pool.SERVER_DOWN, tries=PORTAL_PROXIES,
                                   content='[]', headers={
             'Cookie': cookie_header(jar),
             'User-Agent': UA,
@@ -741,7 +744,7 @@ async def loop(targets, secret):
         fails, down_since, down_told = 0, None, False  # the portal itself not answering
 
         while True:
-            pending = False
+            pending, outage = False, False
             try:
                 before = cookie_header(jar)
                 # nothing saved for a target means everything listed, old ones too
@@ -826,19 +829,24 @@ async def loop(targets, secret):
                         'update PORTAL_COOKIE on Render.') != 'retry'
             except Exception as e:
                 print(f'[PORTAL] error: {type(e).__name__}: {str(e)[:200]}')
-                pending = True  # the portal or the network hiccuped: try again soon, not in an hour
-                if isinstance(e, httpx.TransportError) or (
-                        isinstance(e, httpx.HTTPStatusError) and e.response.status_code >= 500):
+                if not (isinstance(e, httpx.TransportError) or (
+                        isinstance(e, httpx.HTTPStatusError) and e.response.status_code >= 500)):
+                    pending = True  # something else went wrong: look again in 10 minutes
+                else:
                     fails += 1
+                    outage = fails <= OUTAGE_RETRIES
                     down_since = down_since or time.time()
                     if fails >= DOWN_AFTER and not down_told and targets[0][0] == 'telegram':
                         why = (f'HTTP {e.response.status_code}' if isinstance(e, httpx.HTTPStatusError)
                                else type(e).__name__)
                         mins = int((time.time() - down_since) // 60)
                         down_told = await targets[0][1](
-                            f'Portal has not answered for {mins} min ({why}). Nothing is lost: I retry '
-                            'every 10 minutes and send anything new once it is back.') != 'retry'
-            await asyncio.sleep(RETRY_EVERY if pending else CHECK_EVERY)
+                            f'Portal has not answered for {mins} min ({why}). Nothing is lost: I check '
+                            f'every minute for {OUTAGE_RETRIES} minutes, then hourly, and send anything '
+                            'new once it is back.') != 'retry'
+            if fails == OUTAGE_RETRIES + 1:
+                print(f'[PORTAL] still down after {OUTAGE_RETRIES} retries, back to checking every {CHECK_EVERY // 60} min')
+            await asyncio.sleep(RETRY_EVERY if pending else OUTAGE_RETRY if outage else CHECK_EVERY)
 
 
 # ---- command line helpers ----
