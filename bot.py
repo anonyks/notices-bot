@@ -269,9 +269,11 @@ async def get_exam():
     return notices
 
 
+# department-approved includes every campus-approved notice, plus the ones only a
+# department approved (exam schedules, defense schedules): campus-only missed those
 TCIOE_API_URL = (
     'https://portal-api.tcioe.edu.np/api/v1/public/notice-mod/notices'
-    '?offset=0&limit=10&is_approved_by_campus=true&ordering=-published_at'
+    '?offset=0&limit=10&is_approved_by_department=true&ordering=-published_at'
 )
 
 
