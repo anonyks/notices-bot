@@ -1,8 +1,10 @@
 """Outbound requests that rotate through proxies when something blocks them.
 
-Proxies come from the DISCORD_PROXIES (or PROXIES) environment variable:
-URLs like http://user:pass@host:port, separated by commas, spaces or new
-lines. They hold passwords, so a proxy is only ever printed as "proxy 3/26".
+Proxies come from the DISCORD_PROXIES (or PROXIES) environment variable,
+separated by commas, spaces or new lines. Either layout works, quotes or not:
+    http://user:pass@host:port
+    http://host:port:user:pass      (what Webshare's list export gives)
+They hold passwords, so a proxy is only ever printed as "proxy 3/26".
 
 send() tries another IP when:
   - the proxy itself fails (bad login, out of data, refused, unreachable)
@@ -13,6 +15,7 @@ target (read timeouts, 5xx), so nothing gets posted twice.
 import os
 import re
 import time
+from urllib.parse import quote
 
 import httpx
 
@@ -26,11 +29,30 @@ _next = 0
 _resting = {}  # proxy -> time.monotonic() when it may be used again
 
 
+def normalize(item):
+    """One proxy as http://user:pass@host:port, or None if it is not one."""
+    item = item.strip().strip('\'", ;')
+    scheme, sep, rest = item.partition('://')
+    if not sep:
+        scheme, rest = 'http', item
+    if scheme not in ('http', 'https') or not rest:
+        return None
+    if '@' in rest:
+        return f'{scheme}://{rest}'
+    parts = rest.split(':')
+    if len(parts) == 4 and parts[1].isdigit():  # host:port:user:pass
+        host, port, user, password = parts
+        return f'{scheme}://{quote(user, safe="")}:{quote(password, safe="")}@{host}:{port}'
+    if len(parts) == 2 and parts[1].isdigit():  # host:port, no login
+        return f'{scheme}://{rest}'
+    return None
+
+
 def load():
     global _proxies
     raw = os.getenv('DISCORD_PROXIES') or os.getenv('PROXIES') or ''
     _proxies = list(dict.fromkeys(
-        p for p in re.split(r'[\s,]+', raw) if p.startswith(('http://', 'https://'))))
+        p for p in (normalize(x) for x in re.split(r'[\s,]+', raw)) if p))
     print(f'[PROXY] {len(_proxies)} available' if _proxies else '[PROXY] none set, sending direct')
     return len(_proxies)
 
