@@ -23,6 +23,7 @@ import httpx
 
 TRY_MAX = 5  # proxies tried for one request
 RETRY_STATUS = {402, 403, 407, 429}
+SERVER_DOWN = {500, 502, 503, 504, 520, 521, 522, 523, 524}  # pass as also_retry for read-only calls only
 PROXY_COOLDOWN = 900  # seconds a proxy rests after it failed to connect or log in
 LIMIT_COOLDOWN = 120  # seconds it rests after the target blocked or limited it
 
@@ -103,9 +104,12 @@ def _may_resend(method, exc):
     return method.upper() in ('GET', 'HEAD') and isinstance(exc, httpx.TransportError)
 
 
-async def send(direct, method, url, *, direct_first=False, **kwargs):
+async def send(direct, method, url, *, direct_first=False, also_retry=(), **kwargs):
     """direct: the normal httpx client. direct_first=True for sites that work
-    without a proxy (try those directly, proxies only if blocked)."""
+    without a proxy (try those directly, proxies only if blocked).
+    also_retry: more statuses that should try another route, for requests that
+    only read (a server error may be this address being turned away)."""
+    retry_on = RETRY_STATUS | set(also_retry)
     follow = kwargs.pop('follow_redirects', direct.follow_redirects)
     last_resp = None
     last_exc = None
@@ -121,7 +125,7 @@ async def send(direct, method, url, *, direct_first=False, **kwargs):
                 raise
             last_exc = e
         else:
-            if not _proxies or r.status_code not in RETRY_STATUS:
+            if not _proxies or r.status_code not in retry_on:
                 return r
             last_resp = r
             print(f'[PROXY] direct got HTTP {r.status_code}, trying proxies')
@@ -141,7 +145,7 @@ async def send(direct, method, url, *, direct_first=False, **kwargs):
             last_exc = e
             print(f'[PROXY] {label} failed ({type(e).__name__}), next')
             continue
-        if r.status_code in RETRY_STATUS:
+        if r.status_code in retry_on:
             _resting[proxy] = time.monotonic() + LIMIT_COOLDOWN
             last_resp = r
             print(f'[PROXY] {label} got HTTP {r.status_code}, next')

@@ -204,7 +204,7 @@ def parse_flight(raw):
 
 
 async def _get(client, jar, path):
-    r = await proxy_pool.send(client, 'GET', BASE + path, direct_first=True,
+    r = await proxy_pool.send(client, 'GET', BASE + path, direct_first=True, also_retry=proxy_pool.SERVER_DOWN,
                               headers={'Cookie': cookie_header(jar), 'User-Agent': UA})
     if r.status_code in (301, 302, 303, 307, 308, 401):
         raise SessionExpired()
@@ -218,7 +218,7 @@ async def _find_action_id(client, jar):
     page = (await _get(client, jar, '/dashboard')).text
     pattern = re.compile(r'createServerReference\)\("([0-9a-f]{30,})"[^)]{0,200}?"fetchNotifications"\)')
     for src in dict.fromkeys(re.findall(r'/_next/static/chunks/[^"\'\\ ]+?\.js', page)):
-        r = await proxy_pool.send(client, 'GET', BASE + src, direct_first=True, headers={'User-Agent': UA})
+        r = await proxy_pool.send(client, 'GET', BASE + src, direct_first=True, also_retry=proxy_pool.SERVER_DOWN, headers={'User-Agent': UA})
         found = pattern.search(r.text) if r.status_code == 200 else None
         if found:
             return found.group(1)
@@ -234,7 +234,8 @@ async def fetch_notifications(client, jar):
     for attempt in (1, 2):
         if not _action_id:
             _action_id = await _find_action_id(client, jar)
-        r = await proxy_pool.send(client, 'POST', BASE + '/dashboard', direct_first=True, content='[]', headers={
+        r = await proxy_pool.send(client, 'POST', BASE + '/dashboard', direct_first=True, also_retry=proxy_pool.SERVER_DOWN,
+                                  content='[]', headers={
             'Cookie': cookie_header(jar),
             'User-Agent': UA,
             'Accept': 'text/x-component',
