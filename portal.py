@@ -232,9 +232,15 @@ async def _find_action_id(client, jar):
 async def fetch_notifications(client, jar):
     global _action_id
     # this call is what renews the session
-    session = (await _get(client, jar, '/api/auth/session')).json()
-    if not session or not session.get('user'):
-        raise SessionExpired()
+    try:
+        session = (await _get(client, jar, '/api/auth/session')).json()
+        if not session or not session.get('user'):
+            raise SessionExpired()
+    except (httpx.HTTPStatusError, httpx.TransportError) as e:
+        if isinstance(e, httpx.HTTPStatusError) and e.response.status_code < 500:
+            raise
+        # the session endpoint is down but the notifications call may not be: go on
+        print(f'[PORTAL] session check unavailable ({_why(e)}), asking for the notifications anyway')
     for attempt in (1, 2):
         if not _action_id:
             _action_id = await _find_action_id(client, jar)
@@ -496,6 +502,15 @@ def _find_gist():
     return ids[0] if ids else ''
 
 
+def _why(e):
+    """What went wrong, with the step and status but never a query string or a value."""
+    if isinstance(e, LoginFailed):
+        return str(e)
+    if isinstance(e, httpx.HTTPStatusError):
+        return f'HTTP {e.response.status_code} from {urlparse(str(e.request.url)).path}'
+    return type(e).__name__
+
+
 def _gist_write(files):
     """Write {filename: content} into the state Gist with gh. (ok, error text)."""
     ok, err = False, ''
@@ -550,7 +565,7 @@ async def relay(creds):
     except SessionExpired:
         return False
     except Exception as e:
-        print('refresh: could not fetch the notifications:', type(e).__name__)
+        print('refresh: could not fetch the notifications:', _why(e))
         return True  # the portal itself is having trouble: nothing to sign in again for
     ok, err = _gist_write({RELAY_FILE: json.dumps({'at': time.time(), 'items': items})})
     print(f'refresh: left {len(items)} notifications for the bot' if ok else f'refresh: could not write the Gist {err}')
@@ -578,7 +593,7 @@ async def refresh(if_due=False):
             items = await fetch_notifications(client, jar)  # proves the session works, and renews it
     except Exception as e:
         _save_refresh_state(fail=now)
-        print('refresh: sign-in failed:', str(e) if isinstance(e, LoginFailed) else type(e).__name__)
+        print('refresh: sign-in failed:', _why(e))
         return False
     blob = json.dumps({'at': now, 'cookie': seal(cookie_header(jar), _handoff_key(creds[2]))})
     ok, err = _gist_write({HANDOFF_FILE: blob, RELAY_FILE: json.dumps({'at': now, 'items': items})})
