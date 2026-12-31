@@ -371,6 +371,8 @@ async def login(client, user, password, totp_secret, proxied=False, device=None)
         return {k: v for k, v in cookies.items() if _wanted(k)}  # no code asked for
     if not verify or '/login/verify' not in verify:
         why = re.search(r'[?&]error=(\w+)', r.headers.get('location', ''))
+        if why and why.group(1) == 'GeoBlocked':
+            raise LoginFailed("the portal blocks sign-ins from this server's location (GeoBlocked)")
         raise LoginFailed('the portal rejected the username or password'
                           + (f' ({why.group(1)})' if why else f' (status {r.status_code})'))
     for attempt in (1, 2):
@@ -396,7 +398,7 @@ async def login_any(client, user, password, totp_secret):
     try:
         return await login(client, user, password, totp_secret)
     except LoginFailed as first:
-        if 'rejected the username or password' not in str(first) or not proxy_pool.count():
+        if not any(k in str(first) for k in ('rejected the username or password', 'GeoBlocked')) or not proxy_pool.count():
             raise
         try:
             jar = await login(client, user, password, totp_secret, proxied=True)
@@ -786,7 +788,8 @@ async def loop(targets, secret):
                 if await adopt():
                     remember()
                 first = not self_login and not handoff_exists  # prove the login works, unless a Mac does it
-                if creds and (first or time.time() - since >= RELOGIN_AFTER) and await sign_in():
+                # when a Mac signs in for us, the server never tries: the portal turns its location away
+                if creds and (first or (not handoff_exists and time.time() - since >= RELOGIN_AFTER)) and await sign_in():
                     remember()
                 try:
                     items = await fetch()
@@ -827,12 +830,17 @@ async def loop(targets, secret):
                     await targets[0][1](f'Portal is back after {mins} min. Checked {len(items)} '
                                         f'notifications, {delivered} new sent.')
                 fails, down_since, down_told = 0, None, False
-                if not creds and not age_warned and time.time() - since >= WARN_AFTER:
+                if (not creds or handoff_exists) and not age_warned and time.time() - since >= WARN_AFTER:
                     hours = int((time.time() - since) // 3600)
-                    if await targets[0][1](
+                    text = (f'Portal session is {hours} hours old and your Mac has not refreshed it. '
+                            'Forwarding stops at about 72 hours. Wake the Mac. If the sign-in job is not '
+                            'running, load it with: launchctl bootstrap gui/$(id -u) '
+                            '~/Library/LaunchAgents/com.notices-bot.portal-refresh.plist'
+                            if handoff_exists else
                             f'Portal session is {hours} hours old. Sessions have stopped working '
                             'after about 3 days, so sign in to the portal again and update '
-                            'PORTAL_COOKIE on Render soon.') != 'retry':
+                            'PORTAL_COOKIE on Render soon.')
+                    if await targets[0][1](text) != 'retry':
                         age_warned = True
                         remember()
                         print('[PORTAL] sent the session age warning')
