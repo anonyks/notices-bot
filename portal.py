@@ -267,12 +267,24 @@ async def fetch_notifications(client, jar):
         return result['notifications']
 
 
+# the only kinds that are ever forwarded; anything else (security, new kinds) is dropped
+WANTED_SOURCES = ('classroom', 'portal')
+
+
 def is_account_alert(n):
-    """Account security alerts (a sign-in from a new device and the like) are
-    for you only: they must never reach a Discord channel."""
+    """Account security alerts (a sign-in from a new device, a passkey added and the
+    like) are private: they must never be forwarded anywhere."""
     path = urlparse(str(n.get('link') or '')).path.rstrip('/')
     title = str(n.get('title') or '').lower()
-    return path == '/activity' or title.startswith('sign-in') or 'new device' in title
+    kind = f"{n.get('source') or ''} {n.get('category') or ''}".lower()
+    return (path in ('/activity', '/account/security') or path.startswith('/account')
+            or 'security' in kind or title.startswith('sign-in') or 'new device' in title
+            or 'passkey' in title or 'password' in title)
+
+
+def is_wanted(n):
+    """Forward only classroom and portal notices, and never an account alert."""
+    return str(n.get('source') or '').lower() in WANTED_SOURCES and not is_account_alert(n)
 
 
 def format_notification(n):
@@ -799,7 +811,12 @@ async def loop(targets, secret):
                     remember()
                     items = await fetch()
                 warned = False
-                items = [n for n in items if not is_account_alert(n)]
+                dropped = [n for n in items if not is_wanted(n)]
+                if dropped:
+                    # kinds only, never the text: so a new kind that gets blocked is visible
+                    kinds = sorted({f"{n.get('source')}/{n.get('category')}" for n in dropped})
+                    print(f'[PORTAL] not forwarded: {len(dropped)} ({", ".join(kinds)})')
+                items = [n for n in items if is_wanted(n)]
 
                 for name, send in targets:
                     done = list(sent.get(name) or [])
