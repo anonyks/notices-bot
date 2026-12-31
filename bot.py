@@ -470,7 +470,10 @@ async def _discord_post(url, *, json=None, data=None, files=None, timeout=30, tr
 
 
 # errors raised before the request reached the server, so a retry can't duplicate
-NOT_SENT_ERRORS = (httpx.ConnectError, httpx.ConnectTimeout)
+# the request never fully left, so nothing was posted and sending again is safe
+# (a lost reply, like ReadError, is different: it may have arrived)
+NOT_SENT_ERRORS = (httpx.ConnectError, httpx.ConnectTimeout, httpx.WriteTimeout,
+                   httpx.WriteError, httpx.PoolTimeout)
 
 
 def _outcome(status_code):
@@ -824,9 +827,27 @@ async def _deliver_notice(record):
     await _save_delivery(record)
 
 
+# Notices whose Telegram delivery came back unsure but never arrived: send once more,
+# as text and link. Each is done once (the record remembers), so listing it stays harmless.
+REQUEUE_TELEGRAM = ('https://exam.ioe.tu.edu.np/notices/16932',)
+
+
+def requeue_telegram():
+    if not tg_token:
+        return
+    for r in store.load_scraped():
+        if r.get('link') in REQUEUE_TELEGRAM and not r.get('requeued') and not r.get('waiting'):
+            r['requeued'] = True
+            r['waiting'] = {'telegram': [str(c) for c in tg_chat_ids], 'discord': []}
+            r['attempts'] = NOTICE_TEXT_ONLY_AFTER  # text and link first: the big file is what timed out
+            store.update_scraped(r)
+            print(f'[MONITOR] sending to Telegram again: {r.get("title")}')
+
+
 async def deliver_notices():
     """Send queued notices, retrying only the destinations that failed. Older
     history has no 'waiting' entry, so it is never resent."""
+    requeue_telegram()
     for record in [r for r in store.load_scraped() if r.get('waiting')]:
         try:
             await _deliver_notice(record)
