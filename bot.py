@@ -759,6 +759,9 @@ async def send_telegram(chat_id, msg, files):
 
 NOTICE_MAX_TRIES = 144  # about a day at one try per 10 minutes
 NOTICE_TEXT_ONLY_AFTER = 3  # then stop waiting on attachments and send text + link
+UNSURE_RETRIES = 2  # a lost reply may mean it arrived: send again as text and link, this many times at most
+UNSURE_FOLLOWUPS = 5  # and look again every minute for this many minutes, not in ten
+UNSURE_FOLLOWUP_WAIT = 60
 
 
 def queue_notice(n):
@@ -811,6 +814,15 @@ async def _deliver_notice(record):
             label = f'telegram {chats.index(dest) + 1}'
             state = await send_telegram(dest, msg, files)
         print(f'[MONITOR] {label}: {state} (try {record["attempts"]})')
+        if state == 'unsure':
+            # never settle for "unsure": only a confirmed send finishes a destination
+            counts = record.setdefault('unsure', {})
+            key = f'{kind}:{dest}'
+            counts[key] = counts.get(key, 0) + 1
+            if counts[key] <= UNSURE_RETRIES:
+                state = 'retry'
+                record['attempts'] = max(record['attempts'], NOTICE_TEXT_ONLY_AFTER)  # next try: no files
+                print(f'[MONITOR] {label}: no confirmation, sending again as text and link')
         if state != 'retry':
             waiting[kind].remove(dest)
         await _save_delivery(record)
@@ -819,7 +831,7 @@ async def _deliver_notice(record):
     if left and record['attempts'] < NOTICE_MAX_TRIES:
         print(f'[MONITOR] {left} destination(s) will retry: {title}')
     else:
-        for key in ('waiting', 'attempts', 'medias'):
+        for key in ('waiting', 'attempts', 'medias', 'unsure'):
             record.pop(key, None)
         if left:
             print(f'[MONITOR] giving up on {left} destination(s): {title}')
@@ -842,6 +854,16 @@ def requeue_telegram():
             r['attempts'] = NOTICE_TEXT_ONLY_AFTER  # text and link first: the big file is what timed out
             store.update_scraped(r)
             print(f'[MONITOR] sending to Telegram again: {r.get("title")}')
+
+
+async def deliver_notices_sure():
+    """Deliver, and while a destination is unconfirmed look again every minute."""
+    await deliver_notices()
+    for _ in range(UNSURE_FOLLOWUPS):
+        if not any(r.get('waiting') and r.get('unsure') for r in store.load_scraped()):
+            return
+        await asyncio.sleep(UNSURE_FOLLOWUP_WAIT)
+        await deliver_notices()
 
 
 async def deliver_notices():
@@ -1098,7 +1120,7 @@ async def run():
                     queue_notice(n)
                     save(n['link'])
                     posted.append(n['link'])
-            await deliver_notices()
+            await deliver_notices_sure()
             await asyncio.sleep(CHECK_EVERY)
         except Exception as e:
             print(f'[MONITOR] error: {e}')
